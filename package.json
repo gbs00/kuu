@@ -1,0 +1,24 @@
+{
+  "name": "kuu",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:desktop": "npm -w @kuu/desktop run dev",
+    "tauri:dev": "npm -w @kuu/desktop run tauri:dev",
+    "tauri:build": "npm -w @kuu/desktop run tauri:build",
+    "build:release": "npm run build && cargo build --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol",
+    "build:packages": "npm -w @kuu/shared run build && npm -w @kuu/extractor run build",
+    "build:desktop": "npm run build:packages && npm -w @kuu/desktop run build",
+    "build:extension": "npm run build:packages && npm -w @kuu/extension run build",
+    "build": "npm run build:packages && npm -w @kuu/desktop run build && npm -w @kuu/extension run build",
+    "typecheck": "npm -w @kuu/shared run typecheck && npm -w @kuu/extractor run typecheck && npm -w @kuu/desktop run typecheck && npm -w @kuu/extension run typecheck",
+    "test": "npm -w @kuu/shared run test && npm -w @kuu/extractor run test && npm -w @kuu/desktop run test",
+    "test:rust": "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml",
+    "check:all": "npm run build:packages && npm run typecheck && npm run test && npm run build && npm run test:rust"
+  }
+}

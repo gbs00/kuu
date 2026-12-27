@@ -1,0 +1,46 @@
+[package]
+name = "kuu"
+version = "0.1.0"
+description = "Kuu — Local-first macOS personal reader, clipper, and Obsidian knowledge workbench"
+authors = ["Tim"]
+edition = "2021"
+
+[lib]
+name = "kuu_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+jieba-rs = "0.7"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "deflate"] }
+feed-rs = "2.3"
+scraper = "0.22"
+ego-tree = "0.10"
+quick-xml = "0.42"
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+subtle = "2.6"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+thiserror = "2"
+anyhow = "1"
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+tempfile = "3"
+flate2 = "1"

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1128" height="448" viewBox="0 0 1128 448">
+  <title>Kuu · 空与无限</title>
+  <rect x="0" y="0" width="1128" height="448" rx="0" fill="#F7F4EC"/>
+  <rect x="385" y="72" width="0.85" height="300" rx="0" fill="#E1DBD1"/>
+  <rect x="743" y="72" width="0.85" height="300" rx="0" fill="#E1DBD1"/>
+  <g transform="translate(206 182) rotate(0) scale(1.06794) translate(-120 -120)">
+    <g transform="translate(128 74) rotate(0) scale(1) translate(-128 -74)" opacity="1">
+      <path d="M221 81C237 139 188 208 121 208C62 208 16 156 16 105C16 65 50 27 146 36C78 38 42 77 42 106C42 179 203 173 221 81Z" fill-rule="evenodd" fill="#282521"/>
+    </g>
+    <g transform="translate(128 74) rotate(-14) scale(0.501) translate(-128 -74)" opacity="1">
+      <path d="M221 81C237 139 188 208 121 208C62 208 16 156 16 105C16 65 50 27 146 36C78 38 42 77 42 106C42 179 203 173 221 81Z" fill-rule="evenodd" fill="#282521"/>
+    </g>
+    <g transform="translate(128 74) rotate(-28) scale(0.251001) translate(-128 -74)" opacity="1">
+      <path d="M221 81C237 139 188 208 121 208C62 208 16 156 16 105C16 65 50 27 146 36C78 38 42 77 42 106C42 179 203 173 221 81Z" fill-rule="evenodd" fill="#282521"/>
+    </g>
+  </g>
+  <text x="207" y="354" text-anchor="middle" font-family="Hiragino Sans GB" fill="#282521" font-size="24" letter-spacing="2">看不见底</text>
+  <g transform="translate(564 182) rotate(0) scale(1.047) translate(-120 -120)">
+    <path d="M16 92C16 54 40 34 71 34C129 34 145 137 205 96C185 123 138 122 102 84C69 49 31 63 31 93C31 122 70 135 103 105C148 154 214 131 214 88C214 62 187 46 152 89L136 69C162 35 192 31 211 52C230 73 227 108 213 137C195 176 159 199 120 199C64 199 16 155 16 92Z" fill-rule="evenodd" fill="#282521"/>
+  </g>
+  <text x="565" y="354" text-anchor="middle" font-family="Hiragino Sans GB" fill="#282521" font-size="24" letter-spacing="2">走不到头</text>
+  <g transform="translate(922 182) rotate(0) scale(1.01559) translate(-120 -120)">
+    <path d="M18 103C18 51 61 20 120 20C179 20 222 51 222 103C222 165 178 211 120 211C62 211 18 165 18 103ZM30 95C70 105 148 73 210 95C193 60 160 40 120 40C79 40 45 59 30 95ZM33 104C94 141 146 93 208 105C131 76 97 129 33 104Z" fill-rule="evenodd" fill="#282521"/>
+    <circle cx="90" cy="67" r="10.75" fill="#D69036"/>
+  </g>
+  <text x="923" y="354" text-anchor="middle" font-family="Hiragino Sans GB" fill="#282521" font-size="24" letter-spacing="2">望不到边</text>
+</svg>

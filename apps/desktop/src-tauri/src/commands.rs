@@ -1,0 +1,404 @@
+use crate::db::Database;
+use crate::media::{
+    sanitize_image_candidate_urls, ImageJob, MediaCacheQueue, MediaJobKind,
+    MAX_CLIP_IMAGES_PER_ARTICLE,
+};
+use crate::models::{
+    AddFeedInput, AddFeedResponse, ArticleDetail, ArticleListPage, ArticleListQuery,
+    ArticleMediaResponse, ClipPayload, ClipResponse, CreateHighlightInput, FeedItem,
+    FeedRefreshResult, FtsBenchResult, FullTextFetchResult, HighlightItem, HighlightListPage,
+    HighlightListQuery, IngestServerStatus, OpmlImportResult, PicGoHealthStatus, ReaderSettings,
+    RssStats, StressSeedResult, UpdateArticlePatch, UpdateFeedPatch, UpdateHighlightInput,
+    WriteBurstResult,
+};
+use crate::picgo::check_picgo_health;
+use crate::rss::RssService;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use tauri::State;
+
+pub struct AppState {
+    pub db: Database,
+    pub rss: RssService,
+    pub media_queue: MediaCacheQueue,
+    pub ingest_status: Arc<IngestServerStatus>,
+    /// Stored strictly in Rust memory — NEVER returned over IPC to WebView JS.
+    pub ingest_token: Arc<String>,
+}
+
+fn write_system_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed launching pbcopy: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("Failed writing to pbcopy: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("pbcopy wait failed: {e}"))?;
+        if !status.success() {
+            return Err("pbcopy exited with non-zero status".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Err("System clipboard command only supported on macOS".to_string())
+    }
+}
+
+fn validate_external_open_url(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("外部链接包含非法控制字符".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > crate::media::MAX_URL_BYTES {
+        return Err("无效的外部链接长度".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("无效的链接地址：{e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("仅允许在系统浏览器打开 http / https 链接".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("链接缺少有效主机名".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("拒绝打开包含内嵌凭据的链接".to_string());
+    }
+    let normalized = parsed.to_string();
+    if normalized.len() > crate::media::MAX_URL_BYTES {
+        return Err("无效的外部链接长度".to_string());
+    }
+    Ok(normalized)
+}
+
+fn open_url_in_system_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("启动系统浏览器失败：{e}"))?;
+        if !status.success() {
+            return Err("系统浏览器未能打开该链接".to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        Err("System browser open command only supported on macOS".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> Result<(), String> {
+    let validated = validate_external_open_url(&url)?;
+    tokio::task::spawn_blocking(move || open_url_in_system_browser(&validated))
+        .await
+        .map_err(|e| format!("打开外部链接任务失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn list_articles(
+    state: State<'_, AppState>,
+    query: ArticleListQuery,
+) -> Result<ArticleListPage, String> {
+    state.db.list_articles(query).await
+}
+
+#[tauri::command]
+pub async fn get_article(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<ArticleDetail>, String> {
+    state.db.get_article(id).await
+}
+
+#[tauri::command]
+pub async fn get_article_media(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<ArticleMediaResponse>, String> {
+    state.db.get_article_media(id).await
+}
+
+#[tauri::command]
+pub async fn create_clip(
+    state: State<'_, AppState>,
+    payload: ClipPayload,
+) -> Result<ClipResponse, String> {
+    let raw_urls: Vec<String> = payload
+        .images
+        .as_ref()
+        .map(|imgs| imgs.iter().map(|c| c.original_url.clone()).collect())
+        .unwrap_or_default();
+    let image_urls = sanitize_image_candidate_urls(&raw_urls, MAX_CLIP_IMAGES_PER_ARTICLE);
+    let res = state.db.upsert_clip(payload).await?;
+    if !image_urls.is_empty() && !res.preserved_user_edits {
+        let _ = state.media_queue.enqueue_clip(ImageJob {
+            article_id: res.article.summary.id.clone(),
+            expected_content_revision: res.article.content_revision,
+            urls: image_urls,
+            kind: MediaJobKind::Manual,
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn update_article(
+    state: State<'_, AppState>,
+    id: String,
+    patch: UpdateArticlePatch,
+) -> Result<ArticleDetail, String> {
+    state.db.update_article(id, patch).await
+}
+
+#[tauri::command]
+pub async fn delete_article(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.delete_article(id).await
+}
+
+#[tauri::command]
+pub async fn list_highlights(
+    state: State<'_, AppState>,
+    query: HighlightListQuery,
+) -> Result<HighlightListPage, String> {
+    state.db.list_highlights(query).await
+}
+
+#[tauri::command]
+pub async fn create_highlight(
+    state: State<'_, AppState>,
+    input: CreateHighlightInput,
+) -> Result<HighlightItem, String> {
+    state.db.create_highlight(input).await
+}
+
+#[tauri::command]
+pub async fn update_highlight(
+    state: State<'_, AppState>,
+    input: UpdateHighlightInput,
+) -> Result<HighlightItem, String> {
+    state.db.update_highlight(input).await
+}
+
+#[tauri::command]
+pub async fn delete_highlight(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.db.delete_highlight(id).await
+}
+
+#[tauri::command]
+pub async fn get_settings(state: State<'_, AppState>) -> Result<ReaderSettings, String> {
+    state.db.get_settings().await
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    patch: serde_json::Value,
+) -> Result<ReaderSettings, String> {
+    state.db.update_settings(patch).await
+}
+
+#[tauri::command]
+pub async fn get_ingest_status(state: State<'_, AppState>) -> Result<IngestServerStatus, String> {
+    Ok(state.ingest_status.as_ref().clone())
+}
+
+#[tauri::command]
+pub async fn copy_ingest_token(state: State<'_, AppState>) -> Result<(), String> {
+    if state.ingest_token.is_empty() {
+        return Err("Ingest token unavailable".to_string());
+    }
+    let token = state.ingest_token.clone();
+    tokio::task::spawn_blocking(move || write_system_clipboard(&token))
+        .await
+        .map_err(|e| format!("Clipboard task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn clear_clipboard() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| write_system_clipboard(""))
+        .await
+        .map_err(|e| format!("Clear clipboard task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn check_picgo(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+) -> Result<PicGoHealthStatus, String> {
+    let target = match endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.to_string(),
+        None => state.db.get_settings().await?.picgo_server_url,
+    };
+    Ok(check_picgo_health(&target).await)
+}
+
+#[tauri::command]
+pub async fn seed_stress_dataset(state: State<'_, AppState>) -> Result<StressSeedResult, String> {
+    state.db.seed_stress_dataset().await
+}
+
+#[tauri::command]
+pub async fn clear_stress_dataset(
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let removed = state.db.clear_stress_dataset().await?;
+    Ok(serde_json::json!({ "removedArticles": removed }))
+}
+
+#[tauri::command]
+pub async fn run_fts_benchmark(state: State<'_, AppState>) -> Result<FtsBenchResult, String> {
+    state.db.run_fts_benchmark().await
+}
+
+#[tauri::command]
+pub async fn run_write_burst_benchmark(
+    state: State<'_, AppState>,
+) -> Result<WriteBurstResult, String> {
+    state.db.run_write_burst_benchmark().await
+}
+
+#[tauri::command]
+pub async fn list_feeds(state: State<'_, AppState>) -> Result<Vec<FeedItem>, String> {
+    state.db.list_feeds().await
+}
+
+#[tauri::command]
+pub async fn get_rss_stats(state: State<'_, AppState>) -> Result<RssStats, String> {
+    state.db.get_rss_stats().await
+}
+
+#[tauri::command]
+pub async fn add_feed(
+    state: State<'_, AppState>,
+    input: AddFeedInput,
+) -> Result<AddFeedResponse, String> {
+    state.rss.add_feed(input).await
+}
+
+#[tauri::command]
+pub async fn update_feed(
+    state: State<'_, AppState>,
+    id: String,
+    patch: UpdateFeedPatch,
+) -> Result<FeedItem, String> {
+    let (updated, enabled_full_text_now) = state
+        .db
+        .update_feed_with_transition(id.clone(), patch)
+        .await?;
+    if enabled_full_text_now {
+        state.rss.clear_attempted_auto_fulltext(&id);
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn delete_feed(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let _ = state.db.delete_feed(id).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn refresh_feed(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<FeedRefreshResult, String> {
+    state.rss.refresh_feed(id).await
+}
+
+#[tauri::command]
+pub async fn refresh_all_feeds(
+    state: State<'_, AppState>,
+) -> Result<Vec<FeedRefreshResult>, String> {
+    state.rss.refresh_all_feeds().await
+}
+
+#[tauri::command]
+pub async fn fetch_article_full_text(
+    state: State<'_, AppState>,
+    id: String,
+    expected_content_revision: i64,
+) -> Result<FullTextFetchResult, String> {
+    state
+        .rss
+        .fetch_article_full_text(id, expected_content_revision)
+        .await
+}
+
+#[tauri::command]
+pub async fn fetch_article_full_text_auto(
+    state: State<'_, AppState>,
+    id: String,
+    expected_content_revision: i64,
+) -> Result<FullTextFetchResult, String> {
+    state
+        .rss
+        .fetch_article_full_text_auto_for_reader(id, expected_content_revision)
+        .await
+}
+
+#[tauri::command]
+pub async fn import_opml(
+    state: State<'_, AppState>,
+    xml_content: String,
+) -> Result<OpmlImportResult, String> {
+    state.rss.import_opml(xml_content).await
+}
+
+#[tauri::command]
+pub async fn export_opml(state: State<'_, AppState>) -> Result<String, String> {
+    state.rss.export_opml().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_open_url;
+
+    #[test]
+    fn validates_external_open_url_strictly() {
+        assert_eq!(
+            validate_external_open_url("  https://shaonan.blog/posts/demo?a=1#top  ").unwrap(),
+            "https://shaonan.blog/posts/demo?a=1#top"
+        );
+        assert_eq!(
+            validate_external_open_url("http://blog.youxu.info/feed.xml").unwrap(),
+            "http://blog.youxu.info/feed.xml"
+        );
+
+        let rejected = [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "smb://127.0.0.1/share",
+            "mailto:test@example.com",
+            "-a Safari https://example.com",
+            "https://user:pass@example.com/secret",
+            "https://example.com/a\nb",
+            "\nhttps://example.com/leading-newline",
+            &format!("https://example.com/{}", "a".repeat(2100)),
+            &format!("https://example.com/{}", "中".repeat(300)),
+        ];
+        for bad in rejected {
+            assert!(
+                validate_external_open_url(bad).is_err(),
+                "Expected URL to be rejected: {bad}"
+            );
+        }
+    }
+}

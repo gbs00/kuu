@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240" color="#282421" fill="#282421">
+  <title>Kuu &#xB7; &#x7A7A;&#x5B57;&#x6210;&#x4E66;</title>
+  <g transform="translate(120 120) scale(1.0388) translate(-100 -100)">
+    <path d="M89 15H111V53L100 46L89 53Z" fill="#E9A028"/>
+    <path d="M18 84V33H81V51H37V84ZM182 84V33H119V51H163V84Z" fill="currentColor"/>
+    <path d="M73 61L89 67Q78 87 55 96L43 83Q65 76 73 61ZM127 61L111 67Q122 87 145 96L157 83Q135 76 127 61Z" fill="currentColor"/>
+    <path d="M30 103Q70 101 100 114Q130 101 170 103V121Q138 119 110 132V159Q142 146 184 150V169Q138 165 100 183Q62 165 16 169V150Q58 146 90 159V132Q62 119 30 121Z" fill="currentColor"/>
+  </g>
+</svg>

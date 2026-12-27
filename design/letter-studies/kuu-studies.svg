@@ -1,0 +1,84 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1152" height="528" viewBox="0 0 1152 528" color="#282421" fill="#282421">
+  <rect x="0" y="0" width="1152" height="528" rx="0" fill="#F7F4ED"/>
+  <rect x="393" y="56" width="1" height="413" rx="0" fill="#E0DCD2"/>
+  <rect x="759" y="56" width="1" height="413" rx="0" fill="#E0DCD2"/>
+  <text x="210" y="67" fill="#907555" text-anchor="middle" font-size="20" font-family="Georgia" font-style="italic">A</text>
+  <g transform="translate(210 216) scale(1.0867499999999999) translate(-100 -100)">
+    <g transform="translate(3 0)">
+      <path d="M113 20C66 24 36 57 36 102C36 135 62 162 99 162C144 162 169 126 160 72C175 89 181 102 181 119C181 153 147 187 99 187C47 187 12 150 12 103C12 48 57 11 113 20Z" fill="currentColor"/>
+      <path d="M87 51C68 78 65 124 99 124C115 124 125 112 125 96V82L136 75L147 82V98C147 125 126 145 99 145C73 145 52 126 52 100C52 77 67 60 87 51Z" fill="currentColor"/>
+      <path d="M125 16H147V70L136 63L125 70Z" fill="#E9A028"/>
+    </g>
+  </g>
+  <text x="210" y="378" fill="#282421" text-anchor="middle" font-size="24" font-family="Hiragino Sans GB" font-weight="600">&#x53CC; U &#x5165;&#x5706;</text>
+  <g transform="translate(164 451) scale(0.36224999999999996) translate(-100 -100)">
+    <g transform="translate(3 0)">
+      <path d="M113 20C66 24 36 57 36 102C36 135 62 162 99 162C144 162 169 126 160 72C175 89 181 102 181 119C181 153 147 187 99 187C47 187 12 150 12 103C12 48 57 11 113 20Z" fill="currentColor"/>
+      <path d="M87 51C68 78 65 124 99 124C115 124 125 112 125 96V82L136 75L147 82V98C147 125 126 145 99 145C73 145 52 126 52 100C52 77 67 60 87 51Z" fill="currentColor"/>
+      <path d="M125 16H147V70L136 63L125 70Z" fill="#282421"/>
+    </g>
+  </g>
+  <g transform="translate(234 451) scale(0.19665) translate(-100 -100)">
+    <g transform="translate(3 0)">
+      <path d="M113 20C66 24 36 57 36 102C36 135 62 162 99 162C144 162 169 126 160 72C175 89 181 102 181 119C181 153 147 187 99 187C47 187 12 150 12 103C12 48 57 11 113 20Z" fill="currentColor"/>
+      <path d="M87 51C68 78 65 124 99 124C115 124 125 112 125 96V82L136 75L147 82V98C147 125 126 145 99 145C73 145 52 126 52 100C52 77 67 60 87 51Z" fill="currentColor"/>
+      <path d="M125 16H147V70L136 63L125 70Z" fill="#282421"/>
+    </g>
+  </g>
+  <g transform="translate(284 451) scale(0.11384999999999999) translate(-100 -100)">
+    <g transform="translate(3 0)">
+      <path d="M113 20C66 24 36 57 36 102C36 135 62 162 99 162C144 162 169 126 160 72C175 89 181 102 181 119C181 153 147 187 99 187C47 187 12 150 12 103C12 48 57 11 113 20Z" fill="currentColor"/>
+      <path d="M87 51C68 78 65 124 99 124C115 124 125 112 125 96V82L136 75L147 82V98C147 125 126 145 99 145C73 145 52 126 52 100C52 77 67 60 87 51Z" fill="currentColor"/>
+      <path d="M125 16H147V70L136 63L125 70Z" fill="#282421"/>
+    </g>
+  </g>
+  <text x="576" y="67" fill="#907555" text-anchor="middle" font-size="20" font-family="Georgia" font-style="italic">B</text>
+  <g transform="translate(576 216) scale(1.029) translate(-100 -100)">
+    <path d="M89 15H111V53L100 46L89 53Z" fill="#E9A028"/>
+    <path d="M18 84V33H81V51H37V84ZM182 84V33H119V51H163V84Z" fill="currentColor"/>
+    <path d="M73 61L89 67Q78 87 55 96L43 83Q65 76 73 61ZM127 61L111 67Q122 87 145 96L157 83Q135 76 127 61Z" fill="currentColor"/>
+    <path d="M30 103Q70 101 100 114Q130 101 170 103V121Q138 119 110 132V159Q142 146 184 150V169Q138 165 100 183Q62 165 16 169V150Q58 146 90 159V132Q62 119 30 121Z" fill="currentColor"/>
+  </g>
+  <text x="576" y="378" fill="#282421" text-anchor="middle" font-size="24" font-family="Hiragino Sans GB" font-weight="600">&#x7A7A;&#x5B57;&#x6210;&#x4E66;</text>
+  <g transform="translate(530 451) scale(0.34299999999999997) translate(-100 -100)">
+    <path d="M89 15H111V53L100 46L89 53Z" fill="#282421"/>
+    <path d="M18 84V33H81V51H37V84ZM182 84V33H119V51H163V84Z" fill="currentColor"/>
+    <path d="M73 61L89 67Q78 87 55 96L43 83Q65 76 73 61ZM127 61L111 67Q122 87 145 96L157 83Q135 76 127 61Z" fill="currentColor"/>
+    <path d="M30 103Q70 101 100 114Q130 101 170 103V121Q138 119 110 132V159Q142 146 184 150V169Q138 165 100 183Q62 165 16 169V150Q58 146 90 159V132Q62 119 30 121Z" fill="currentColor"/>
+  </g>
+  <g transform="translate(600 451) scale(0.1862) translate(-100 -100)">
+    <path d="M89 15H111V53L100 46L89 53Z" fill="#282421"/>
+    <path d="M18 84V33H81V51H37V84ZM182 84V33H119V51H163V84Z" fill="currentColor"/>
+    <path d="M73 61L89 67Q78 87 55 96L43 83Q65 76 73 61ZM127 61L111 67Q122 87 145 96L157 83Q135 76 127 61Z" fill="currentColor"/>
+    <path d="M30 103Q70 101 100 114Q130 101 170 103V121Q138 119 110 132V159Q142 146 184 150V169Q138 165 100 183Q62 165 16 169V150Q58 146 90 159V132Q62 119 30 121Z" fill="currentColor"/>
+  </g>
+  <g transform="translate(650 451) scale(0.10779999999999999) translate(-100 -100)">
+    <path d="M89 15H111V53L100 46L89 53Z" fill="#282421"/>
+    <path d="M18 84V33H81V51H37V84ZM182 84V33H119V51H163V84Z" fill="currentColor"/>
+    <path d="M73 61L89 67Q78 87 55 96L43 83Q65 76 73 61ZM127 61L111 67Q122 87 145 96L157 83Q135 76 127 61Z" fill="currentColor"/>
+    <path d="M30 103Q70 101 100 114Q130 101 170 103V121Q138 119 110 132V159Q142 146 184 150V169Q138 165 100 183Q62 165 16 169V150Q58 146 90 159V132Q62 119 30 121Z" fill="currentColor"/>
+  </g>
+  <text x="942" y="67" fill="#907555" text-anchor="middle" font-size="20" font-family="Georgia" font-style="italic">C</text>
+  <g transform="translate(942 216) scale(1.1550000000000002) translate(-100 -100)">
+    <path d="M9 35H28V164H9ZM28 93C47 75 61 55 68 35H93C85 55 72 75 57 89C57 121 57 144 73 144C84 144 88 136 88 123V80H107V122C107 149 96 164 73 164C46 164 39 142 38 107L28 116Z" fill="currentColor"/>
+    <path d="M118 80H137V122C137 137 142 144 153 144C164 144 169 137 169 122V80H188V123C188 150 176 164 153 164C130 164 118 150 118 123Z" fill="currentColor"/>
+    <path d="M169 35H188V68L178.5 62L169 68Z" fill="#E9A028"/>
+  </g>
+  <text x="942" y="378" fill="#282421" text-anchor="middle" font-size="24" font-family="Hiragino Sans GB" font-weight="600">Kuu &#x8FDE;&#x5199;</text>
+  <g transform="translate(896 451) scale(0.385) translate(-100 -100)">
+    <path d="M9 35H28V164H9ZM28 93C47 75 61 55 68 35H93C85 55 72 75 57 89C57 121 57 144 73 144C84 144 88 136 88 123V80H107V122C107 149 96 164 73 164C46 164 39 142 38 107L28 116Z" fill="currentColor"/>
+    <path d="M118 80H137V122C137 137 142 144 153 144C164 144 169 137 169 122V80H188V123C188 150 176 164 153 164C130 164 118 150 118 123Z" fill="currentColor"/>
+    <path d="M169 35H188V68L178.5 62L169 68Z" fill="#282421"/>
+  </g>
+  <g transform="translate(966 451) scale(0.20900000000000002) translate(-100 -100)">
+    <path d="M9 35H28V164H9ZM28 93C47 75 61 55 68 35H93C85 55 72 75 57 89C57 121 57 144 73 144C84 144 88 136 88 123V80H107V122C107 149 96 164 73 164C46 164 39 142 38 107L28 116Z" fill="currentColor"/>
+    <path d="M118 80H137V122C137 137 142 144 153 144C164 144 169 137 169 122V80H188V123C188 150 176 164 153 164C130 164 118 150 118 123Z" fill="currentColor"/>
+    <path d="M169 35H188V68L178.5 62L169 68Z" fill="#282421"/>
+  </g>
+  <g transform="translate(1016 451) scale(0.12100000000000001) translate(-100 -100)">
+    <path d="M9 35H28V164H9ZM28 93C47 75 61 55 68 35H93C85 55 72 75 57 89C57 121 57 144 73 144C84 144 88 136 88 123V80H107V122C107 149 96 164 73 164C46 164 39 142 38 107L28 116Z" fill="currentColor"/>
+    <path d="M118 80H137V122C137 137 142 144 153 144C164 144 169 137 169 122V80H188V123C188 150 176 164 153 164C130 164 118 150 118 123Z" fill="currentColor"/>
+    <path d="M169 35H188V68L178.5 62L169 68Z" fill="#282421"/>
+  </g>
+</svg>

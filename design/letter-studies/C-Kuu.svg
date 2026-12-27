@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240" color="#282421" fill="#282421">
+  <title>Kuu &#xB7; Kuu &#x8FDE;&#x5199;</title>
+  <g transform="translate(120 120) scale(1.166) translate(-100 -100)">
+    <path d="M9 35H28V164H9ZM28 93C47 75 61 55 68 35H93C85 55 72 75 57 89C57 121 57 144 73 144C84 144 88 136 88 123V80H107V122C107 149 96 164 73 164C46 164 39 142 38 107L28 116Z" fill="currentColor"/>
+    <path d="M118 80H137V122C137 137 142 144 153 144C164 144 169 137 169 122V80H188V123C188 150 176 164 153 164C130 164 118 150 118 123Z" fill="currentColor"/>
+    <path d="M169 35H188V68L178.5 62L169 68Z" fill="#E9A028"/>
+  </g>
+</svg>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Kuu · 看不见底</title>
+  <g transform="translate(128 128) rotate(0) scale(1.02) translate(-120 -120)">
+    <g transform="translate(128 74) rotate(0) scale(1) translate(-128 -74)" opacity="1">
+      <path d="M221 81C237 139 188 208 121 208C62 208 16 156 16 105C16 65 50 27 146 36C78 38 42 77 42 106C42 179 203 173 221 81Z" fill-rule="evenodd" fill="#282521"/>
+    </g>
+    <g transform="translate(128 74) rotate(-14) scale(0.501) translate(-128 -74)" opacity="1">
+      <path d="M221 81C237 139 188 208 121 208C62 208 16 156 16 105C16 65 50 27 146 36C78 38 42 77 42 106C42 179 203 173 221 81Z" fill-rule="evenodd" fill="#282521"/>
+    </g>
+    <g transform="translate(128 74) rotate(-28) scale(0.251001) translate(-128 -74)" opacity="1">
+      <path d="M221 81C237 139 188 208 121 208C62 208 16 156 16 105C16 65 50 27 146 36C78 38 42 77 42 106C42 179 203 173 221 81Z" fill-rule="evenodd" fill="#282521"/>
+    </g>
+  </g>
+</svg>

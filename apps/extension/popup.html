@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Kuu Clipper</title>
+    <link rel="stylesheet" href="./popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="header">
+        <div class="brand">
+          <img src="./icons/icon48.png" class="brand-icon" alt="Kuu" />
+          <span class="brand-name">Kuu</span>
+          <span class="dot" id="conn-dot"></span>
+        </div>
+        <button id="toggle-settings" class="icon-btn" title="连接设置">⚙</button>
+      </header>
+
+      <div id="status-banner" class="banner hidden"></div>
+
+      <section id="settings-panel" class="settings hidden">
+        <label class="field">
+          <span>本地服务地址</span>
+          <input id="server-url" type="text" placeholder="http://127.0.0.1:24781" />
+        </label>
+        <label class="field">
+          <span>本地密钥 Token（在 Kuu 设置中复制）</span>
+          <input id="server-token" type="password" placeholder="粘贴 X-Kuu-Token" autocomplete="off" />
+        </label>
+        <div style="display: flex; gap: 6px;">
+          <button id="save-settings" class="btn-secondary" style="flex: 1;">保存连接配置</button>
+          <button id="clear-token" class="btn-secondary" type="button" style="display: none;">清除密钥</button>
+        </div>
+      </section>
+
+      <main id="clip-form" class="form">
+        <label class="field">
+          <span>标题</span>
+          <input id="article-title" type="text" placeholder="正在提取正文..." />
+        </label>
+
+        <div class="meta-row" id="meta-row">正在解析页面...</div>
+
+        <label class="field">
+          <span>标签（逗号分隔）</span>
+          <input id="article-tags" type="text" placeholder="思考, 技术, 产品" />
+        </label>
+
+        <label class="field">
+          <span>目标位置</span>
+          <select id="article-status">
+            <option value="inbox">暂存箱 (Inbox)</option>
+            <option value="library">文库 (Library)</option>
+          </select>
+        </label>
+
+        <button id="clip-btn" class="btn-primary" disabled>保存到 Kuu</button>
+      </main>
+    </div>
+    <script type="module" src="./popup.ts"></script>
+  </body>
+</html>

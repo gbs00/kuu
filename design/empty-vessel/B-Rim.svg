@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Kuu · 走不到头</title>
+  <g transform="translate(128 128) rotate(0) scale(1) translate(-120 -120)">
+    <path d="M16 92C16 54 40 34 71 34C129 34 145 137 205 96C185 123 138 122 102 84C69 49 31 63 31 93C31 122 70 135 103 105C148 154 214 131 214 88C214 62 187 46 152 89L136 69C162 35 192 31 211 52C230 73 227 108 213 137C195 176 159 199 120 199C64 199 16 155 16 92Z" fill-rule="evenodd" fill="#282521"/>
+  </g>
+</svg>
