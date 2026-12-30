@@ -1,4 +1,7 @@
-use crate::rss::{resolve_safe_http_url, ConvertedMarkdown, MAX_FULLTEXT_HTML_BYTES, MAX_IMAGES_PER_ARTICLE, MAX_MARKDOWN_BYTES};
+use crate::rss::{
+    resolve_safe_http_url, ConvertedMarkdown, ImageSlot, ImageSlots, MAX_DOM_NODES,
+    MAX_EXTRACTED_IMAGES, MAX_FULLTEXT_HTML_BYTES, MAX_MARKDOWN_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,7 +22,7 @@ pub const DEFAULT_NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DEFAULT_NODE_FAILURE_CACHE_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 pub const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
-pub const MAX_WORKER_REQUEST_LINE_BYTES: usize = 6 * 1024 * 1024;
+pub const MAX_WORKER_REQUEST_LINE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_WORKER_RESPONSE_LINE_BYTES: usize = 3 * 1024 * 1024;
 pub const NODE_MAX_OLD_SPACE_MB: u32 = 192;
 pub const MIN_NODE_MAJOR_VERSION: u32 = 18;
@@ -109,6 +112,8 @@ struct WorkerRequestPayload<'a> {
     id: u64,
     url: &'a str,
     html: &'a str,
+    #[serde(rename = "slotPrefix")]
+    slot_prefix: &'a str,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +124,8 @@ struct WorkerResponsePayload {
     markdown: String,
     #[serde(default, rename = "imageUrls")]
     image_urls: Vec<String>,
+    #[serde(default)]
+    slots: Vec<ImageSlot>,
     #[serde(default)]
     error: Option<String>,
 }
@@ -515,7 +522,9 @@ async fn exchange_worker_request(
     html: &str,
     max_response_line_bytes: usize,
 ) -> Result<WorkerExchangeOutcome, String> {
+    let mut slots = ImageSlots::fresh();
     let payload = WorkerRequestPayload {
+        slot_prefix: &slots.prefix,
         id: req_id,
         url,
         html,
@@ -525,7 +534,7 @@ async fn exchange_worker_request(
     line.push(b'\n');
 
     // P2-8: Reject serialized JSON lines exceeding worker's line cap BEFORE writing so a
-    // heavily-escaped 2 MiB HTML does not cause an ID=-1 protocol error or trip the circuit breaker.
+    // heavily-escaped 4 MiB HTML does not cause an ID=-1 protocol error or trip the circuit breaker.
     if line.len() > MAX_WORKER_REQUEST_LINE_BYTES {
         return Ok(WorkerExchangeOutcome::Rejected(
             "request_line_too_large".to_string(),
@@ -562,21 +571,45 @@ async fn exchange_worker_request(
     }
 
     // Re-validate and bound Markdown & image URLs on the Rust side (never blindly trust subprocess output)
-    let markdown = slice_utf8_prefix_local(parsed.markdown.trim(), MAX_MARKDOWN_BYTES).to_string();
+    if parsed.markdown.len() > MAX_MARKDOWN_BYTES {
+        return Ok(WorkerExchangeOutcome::Rejected(
+            "markdown_too_large".to_string(),
+        ));
+    }
+    let markdown = parsed.markdown.trim().to_string();
     if markdown.is_empty() {
         return Ok(WorkerExchangeOutcome::Rejected("empty_markdown".to_string()));
     }
 
     let base_url = Url::parse(url).ok();
+    if parsed.slots.len() > MAX_DOM_NODES {
+        return Ok(WorkerExchangeOutcome::Rejected(
+            "too_many_image_slots".into(),
+        ));
+    }
+    for (id, mut slot) in parsed.slots.into_iter().enumerate() {
+        let Some(url) = resolve_safe_http_url(&slot.url, base_url.as_ref()) else {
+            return Ok(WorkerExchangeOutcome::Rejected("invalid_slot_url".into()));
+        };
+        if slot.slot_id != id || slot.inline != crate::media::is_kuu_inline_url(url.as_str()) {
+            return Ok(WorkerExchangeOutcome::Rejected(
+                "invalid_slot_identity".into(),
+            ));
+        }
+        slot.url = url.into();
+        slots.entries.push(slot);
+    }
     let mut seen = HashSet::new();
     let mut image_urls = Vec::new();
     for raw in parsed.image_urls {
-        if image_urls.len() >= MAX_IMAGES_PER_ARTICLE {
+        if image_urls.len() >= MAX_EXTRACTED_IMAGES {
             break;
         }
         if let Some(resolved) = resolve_safe_http_url(&raw, base_url.as_ref()) {
             let s = resolved.to_string();
-            if seen.insert(s.clone()) {
+            if (crate::media::is_remote_image_candidate(&s) || crate::media::is_kuu_inline_url(&s))
+                && seen.insert(s.clone())
+            {
                 image_urls.push(s);
             }
         }
@@ -584,6 +617,7 @@ async fn exchange_worker_request(
 
     Ok(WorkerExchangeOutcome::Accepted(ConvertedMarkdown {
         markdown,
+        slots,
         image_urls,
     }))
 }
@@ -950,17 +984,6 @@ async fn verify_node_binary(path: &Path) -> bool {
     )
 }
 
-fn slice_utf8_prefix_local(raw: &str, max_bytes: usize) -> &str {
-    if raw.len() <= max_bytes {
-        return raw;
-    }
-    let mut idx = max_bytes;
-    while idx > 0 && !raw.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    &raw[..idx]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,6 +1322,142 @@ done
     }
 
     #[tokio::test]
+    #[ignore = "real Node CJS integration test with RSS queue"]
+    async fn real_bundled_defuddle_worker_only_surviving_slots_reach_queue() {
+        use crate::media::{ImageJob, MediaCacheQueue, MediaJobKind};
+        use crate::rss::{finalize_fulltext, preprocess_fulltext_html_inline_data_uris};
+        let raw = format!(
+            r#"<html><body><article class="post-content"><h1>真实图示</h1>
+            <p>{}</p><p>![demo](https://cdn.site/x.png)</p>
+            <table><tr>{}<td><img src="https://cdn.site/x.png"></td></tr></table>
+            <p>![](&lt;https://broken.example/a<img src="https://cdn.site/real.png" alt="kept"></p>
+            <p><a href="/detail">查看图示 <img data-echo="https://cdn.site/lazy.png"
+            src="data:image/png;base64,AAAA"></a></p></article></body></html>"#,
+            "这是一篇介绍图片与代码用法的技术长文，每一个示例都要和真实的插图区分开。".repeat(12),
+            "<td>示例</td>".repeat(64)
+        );
+        let prep = preprocess_fulltext_html_inline_data_uris(&raw).unwrap();
+        let client = DefuddleWorkerClient::new(
+            None,
+            DefuddleWorkerConfig {
+                script_override: Some(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/defuddle-worker.cjs"),
+                ),
+                ..Default::default()
+            },
+        );
+        let converted = client
+            .extract(
+                prep.html,
+                "https://blog.site/post".into(),
+                ExtractPriority::Manual,
+            )
+            .await
+            .unwrap();
+        client.shutdown().await;
+        let prefix = converted.slots.prefix.clone();
+        let article =
+            finalize_fulltext(converted, prep.inline_prefix.clone(), prep.inline_payloads)
+                .await
+                .unwrap();
+        assert!(
+            !article.markdown.contains(&prefix) && !article.markdown.contains(&prep.inline_prefix)
+        );
+        assert!(
+            article.markdown.contains("broken.example/a")
+                && article
+                    .markdown
+                    .contains("![kept](<https://cdn.site/real.png>)"),
+            "{}",
+            article.markdown
+        );
+        let (queue, _clip, mut rss) = MediaCacheQueue::new_with_channels_for_test(1, 1);
+        queue.enqueue_rss(ImageJob {
+            article_id: "slots".into(),
+            expected_content_revision: 2,
+            urls: article.candidates.remote_urls,
+            kind: MediaJobKind::AutoRss { feed_id: None },
+        });
+        assert_eq!(
+            rss.try_recv().unwrap().job.urls,
+            ["https://cdn.site/real.png", "https://cdn.site/lazy.png"]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "real Node CJS integration test with large inline images"]
+    async fn real_bundled_defuddle_worker_large_inline_raster_and_svg() {
+        use crate::rss::{
+            finalize_fulltext, preprocess_fulltext_html_inline_data_uris, simple_base64_encode,
+        };
+        use rand::{RngCore, SeedableRng};
+        let mut bytes = vec![0_u8; 1024 * 1024 * 3];
+        rand::rngs::StdRng::seed_from_u64(42).fill_bytes(&mut bytes);
+        let png = image::RgbImage::from_raw(1024, 1024, bytes).unwrap();
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(png)
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        let raster = simple_base64_encode(buf.get_ref());
+        let svg = simple_base64_encode(
+            format!("<svg><!--{}--></svg>", "x".repeat(1024 * 1024)).as_bytes(),
+        );
+        let raw = format!(
+            r#"<!doctype html><html><head><title>内联图实测</title></head><body>
+          <article class="post-content"><h1>内联图实测</h1><p>{}</p>
+          <p><img alt="按下 ` 键\" src="data:image/png;base64,{raster}"></p>
+          <p><img alt="unsafe" src=data:image/svg+xml;base64,{svg} title="SVG"></p>
+          <ul><li><pre><code>![示例](https://cdn.site/example.png)</code></pre></li></ul>
+          <p>字面示例 ![fake](https://cdn.site/prose.png)</p>
+          <p>![](&lt;https://broken.example/a<img src="https://cdn.site/real.png" alt="real"></p>
+          <p>这是文章的结尾，确认提取器可以正常返回包含真实图片的正文。</p></article></body></html>"#,
+            "真实打包提取器需要保留文章中的大尺寸光栅图片，同时避免将内联资源传入子进程。"
+                .repeat(8)
+        );
+        assert!(
+            raw.len() > 5 * 1024 * 1024 && raw.len() <= crate::media::MAX_FULLTEXT_RAW_HTML_BYTES
+        );
+        let prep = preprocess_fulltext_html_inline_data_uris(&raw).unwrap();
+        assert_eq!(prep.inline_payloads.len(), 1);
+        assert!(!prep.html.contains("base64,"));
+        let client = DefuddleWorkerClient::new(
+            None,
+            DefuddleWorkerConfig {
+                script_override: Some(
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/defuddle-worker.cjs"),
+                ),
+                ..Default::default()
+            },
+        );
+        // Call the worker directly. Rust fallback cannot make this test pass.
+        let converted = client
+            .extract(
+                prep.html,
+                "https://blog.site/inline".into(),
+                ExtractPriority::Manual,
+            )
+            .await
+            .expect("real bundled Defuddle worker");
+        client.shutdown().await;
+        assert!(
+            converted.markdown.contains(&converted.slots.prefix),
+            "{}",
+            converted.markdown
+        );
+        assert!(converted.markdown.contains("真实打包提取器"));
+        let result = finalize_fulltext(converted, prep.inline_prefix.clone(), prep.inline_payloads)
+            .await
+            .unwrap();
+        assert!(!result.markdown.contains(&prep.inline_prefix));
+        assert!(!result.markdown.contains("data:image/"));
+        assert_eq!(result.candidates.remote_urls, ["https://cdn.site/real.png"]);
+        assert_eq!(result.candidates.inline.len(), 1);
+        let image = &result.candidates.inline[0].media;
+        assert_eq!((image.width, image.height), (1024, 1024));
+        assert!(result.markdown.contains(&image.original_url));
+    }
+
+    #[tokio::test]
     #[ignore = "real Node CJS integration test; run explicitly with --ignored"]
     async fn real_bundled_defuddle_worker_extracts_end_to_end_when_node_present() {
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1360,12 +1519,21 @@ done
             .await
             .expect("bundled Defuddle worker should extract cleanly");
 
+        let slot_prefix = res.slots.prefix.clone();
+        let res = crate::rss::finalize_fulltext(
+            res,
+            "https://kuu-inline.invalid/unused/".into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert!(!res.markdown.contains(&slot_prefix));
         assert!(res.markdown.contains("这是一段用于端到端验证真实打包"));
         assert!(res
             .markdown
             .contains("![图表\\[1\\]](<https://shaonan.blog/img/chart(1).png?sig=a%26b>)"));
         assert_eq!(
-            res.image_urls,
+            res.candidates.remote_urls,
             vec!["https://shaonan.blog/img/chart(1).png?sig=a%26b".to_string()]
         );
         assert!(!res.markdown.contains("https://example.com/cover.png"));

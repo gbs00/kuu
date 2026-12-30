@@ -18,10 +18,21 @@ export const MAX_TABLE_OUTPUT_BYTES = 128 * 1024;
 export interface MarkdownConvertOptions {
   baseUrl?: string;
   maxImages?: number;
+  /** RSS only. The parent assigns a fresh prefix per extraction. */
+  slotPrefix?: string;
+  rssFullText?: boolean;
   maxMarkdownBytes?: number;
 }
 
+export interface ImageSlot {
+  slotId: number;
+  alt: string;
+  url: string;
+  inline: boolean;
+}
+
 export interface MarkdownConvertResult {
+  slots?: ImageSlot[];
   markdown: string;
   imageUrls: string[];
 }
@@ -50,13 +61,13 @@ function isElementNode(node: Node | null | undefined): node is Element {
  * (<table>, <pre>, <code>, math containers) or removes the subtree (<script>, <style>, ...),
  * it MUST NOT be emitted or added to `imageUrls`.
  */
-function isInsideDiscardedImageContainer(node: Node): boolean {
+function isInsideDiscardedImageContainer(node: Node, keepTable: boolean): boolean {
   let cur: Node | null = node.parentNode;
   while (cur) {
     if (isElementNode(cur)) {
       const tag = cur.nodeName.toUpperCase();
       if (
-        tag === "TABLE" ||
+        (tag === "TABLE" && !keepTable) ||
         tag === "PRE" ||
         tag === "CODE" ||
         tag === "MATH" ||
@@ -227,8 +238,11 @@ export function htmlToMarkdownWithImages(
     MAX_MARKDOWN_BYTES
   );
 
-  const placeholderPrefix = generateCollisionFreePrefix(input);
-  const emittedImages: Array<{ url: string; markdown: string }> = [];
+  const slotPrefix = options.rssFullText ? options.slotPrefix : undefined;
+  const slots: ImageSlot[] = [];
+  const placeholderPrefix = slotPrefix ?? generateCollisionFreePrefix(input);
+  const tableImages = new WeakMap<Element, string>();
+  const emittedImages: Array<{ url: string; alt: string; markdown: string }> = [];
 
   const service = new TurndownService({
     headingStyle: "atx",
@@ -276,20 +290,38 @@ export function htmlToMarkdownWithImages(
       !((node as Element).getAttribute("data-formula") || (node as Element).getAttribute("data-latex")),
     replacement: (_content, node) => {
       if (!isElementNode(node)) return "";
-      if (isInsideDiscardedImageContainer(node)) return "";
+      const cell = options.rssFullText ? node.closest("td, th") : null;
+      if (isInsideDiscardedImageContainer(node, !!cell)) return "";
 
       const resolved =
         extractBestImageUrl(node, baseUrl) ||
         resolveSafeHttpUrl(node.getAttribute("src"), baseUrl);
       if (!resolved) return "";
 
+      const host = new URL(resolved).hostname.replace(/\.+$/, "");
+      if (
+        (host === "invalid" || host.endsWith(".invalid")) &&
+        !(options.rssFullText && /^https:\/\/kuu-inline\.invalid\/[0-9a-f]{32}\/\d{38}$/.test(resolved))
+      ) {
+        return "";
+      }
       const alt = node.getAttribute("alt") || "";
       const idx = emittedImages.length;
       emittedImages.push({
         url: resolved,
-        markdown: formatMarkdownImage(alt, resolved),
+        alt,
+        markdown: slotPrefix ? "" : formatMarkdownImage(alt, resolved),
       });
-      return `${placeholderPrefix}${idx}Z`;
+      const token = `${placeholderPrefix}${idx}Z`;
+      // Table conversion rebuilds cells from textContent. Carry only real
+      // child tokens into retained cells, never rescan the Markdown as HTML.
+      if (cell) {
+        const previous = tableImages.get(cell) ?? "";
+        if (previous.length + token.length <= MAX_TABLE_CELL_CHARS) {
+          tableImages.set(cell, previous + token);
+        }
+      }
+      return token;
     },
   });
 
@@ -327,6 +359,7 @@ export function htmlToMarkdownWithImages(
       let totalCells = 0;
       let colCount = 0;
 
+      const columnLimit = options.rssFullText ? 64 : MAX_TABLE_COLS;
       for (const tr of cappedRows) {
         if (totalCells >= MAX_TABLE_CELLS) break;
         const cells = Array.from(tr.children).filter((child) => {
@@ -334,19 +367,20 @@ export function htmlToMarkdownWithImages(
           return t === "TH" || t === "TD";
         });
         const rowCells: string[] = [];
-        for (const cell of cells.slice(0, MAX_TABLE_COLS)) {
+        for (const cell of cells.slice(0, columnLimit)) {
           if (totalCells >= MAX_TABLE_CELLS) break;
           const text = (cell.textContent || "")
             .replace(/\s+/g, " ")
             .replace(/\|/g, "\\|")
             .trim()
             .slice(0, MAX_TABLE_CELL_CHARS);
-          rowCells.push(text);
+          const tokens = tableImages.get(cell) ?? "";
+          rowCells.push(text.slice(0, MAX_TABLE_CELL_CHARS - tokens.length) + tokens);
           totalCells++;
         }
         if (rowCells.length > 0) {
           if (rowCells.length > colCount) {
-            colCount = Math.min(rowCells.length, MAX_TABLE_COLS);
+            colCount = Math.min(rowCells.length, columnLimit);
           }
           matrix.push(rowCells);
         }
@@ -391,6 +425,7 @@ export function htmlToMarkdownWithImages(
   // `maxMarkdownBytes`, recording `imageUrls` strictly for images that fit intact.
   const seenImages = new Set<string>();
   const finalImageUrls: string[] = [];
+  let inlineCount = 0;
   const chunks: string[] = [];
   let bytesUsed = 0;
   let pos = 0;
@@ -426,11 +461,34 @@ export function htmlToMarkdownWithImages(
       const imgIdx = Number(normalized.slice(numStart, numEnd));
       const entry = emittedImages[imgIdx];
       if (entry) {
+        // Only markers surviving Turndown and table clipping get a slot.
+        // Keep markers opaque through IPC. Rust expands once.
+        if (slotPrefix) {
+          const slotId = slots.length;
+          const marker = slotPrefix + slotId + "Z";
+          if (bytesUsed + marker.length > maxMarkdownBytes) break;
+          slots.push({
+            slotId,
+            url: entry.url,
+            alt: entry.alt,
+            inline: entry.url.startsWith("https://kuu-inline.invalid/"),
+          });
+          chunks.push(marker);
+          bytesUsed += marker.length;
+          pos = numEnd + 1;
+          continue;
+        }
         const imgBytes = utf8ByteLength(entry.markdown);
         if (bytesUsed + imgBytes <= maxMarkdownBytes) {
           chunks.push(entry.markdown);
           bytesUsed += imgBytes;
-          if (!seenImages.has(entry.url) && finalImageUrls.length < maxImages) {
+          const inline = options.rssFullText && entry.url.startsWith("https://kuu-inline.invalid/");
+          // Rust applies the combined cap after failed/deduplicated inline images are known.
+          if (
+            !seenImages.has(entry.url) &&
+            (inline ? inlineCount < 64 : finalImageUrls.length - inlineCount < maxImages)
+          ) {
+            if (inline) inlineCount++;
             seenImages.add(entry.url);
             finalImageUrls.push(entry.url);
           }
@@ -454,6 +512,7 @@ export function htmlToMarkdownWithImages(
   return {
     markdown: chunks.join("").trim(),
     imageUrls: finalImageUrls,
+    ...(slotPrefix ? { slots } : {}),
   };
 }
 

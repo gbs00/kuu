@@ -1,6 +1,7 @@
 use crate::media::{
     gc_unreferenced_media_files, generate_synthetic_stress_image, sanitize_image_candidate_urls,
-    CachedMedia, MediaJobKind, MAX_CLIP_IMAGES_PER_ARTICLE, MAX_IMAGES_PER_ARTICLE,
+    CachedMedia, FullTextMedia, MediaJobKind, StagedMedia, MAX_CLIP_IMAGES_PER_ARTICLE,
+    MAX_IMAGES_PER_ARTICLE,
 };
 use crate::models::{
     validate_article_status, validate_highlight_color, validate_source_type, ArticleCursor,
@@ -528,6 +529,8 @@ impl Database {
                         // Clean up stale article_media, article_pending_media & orphan media_assets DB rows
                         // when content is replaced (NEVER deleting shared SHA-256 disk files at runtime),
                         // and atomically persist the new revision's valid image candidates.
+                        tx.execute("DELETE FROM article_media_order WHERE article_id = ?1", [&id])
+                            .map_err(|e| format!("Clear replaced cover order: {e}"))?;
                         tx.execute(
                             "DELETE FROM article_media WHERE article_id = ?1",
                             params![id],
@@ -981,17 +984,21 @@ impl Database {
         pending_image_urls: Vec<String>,
         referrer_url: Option<String>,
     ) -> Result<UpgradeFullTextOutcome, String> {
-        self.upgrade_article_full_text_inner(
+        self.upgrade_full_text_with_candidates(
             None,
             article_id,
             expected_content_revision,
             new_markdown,
             new_html,
             new_excerpt,
-            pending_image_urls,
+            FullTextMedia {
+                remote_urls: sanitize_image_candidate_urls(
+                    &pending_image_urls,
+                    MAX_IMAGES_PER_ARTICLE,
+                ),
+                ..Default::default()
+            },
             referrer_url,
-            #[cfg(test)]
-            None,
         )
         .await
     }
@@ -1033,14 +1040,45 @@ impl Database {
         pending_image_urls: Vec<String>,
         referrer_url: Option<String>,
     ) -> Result<UpgradeFullTextOutcome, String> {
-        self.upgrade_article_full_text_inner(
+        self.upgrade_full_text_with_candidates(
             Some(feed_id),
             article_id,
             expected_content_revision,
             new_markdown,
             new_html,
             new_excerpt,
-            pending_image_urls,
+            FullTextMedia {
+                remote_urls: sanitize_image_candidate_urls(
+                    &pending_image_urls,
+                    MAX_IMAGES_PER_ARTICLE,
+                ),
+                ..Default::default()
+            },
+            referrer_url,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn upgrade_full_text_with_candidates(
+        &self,
+        auto_feed_id: Option<String>,
+        article_id: String,
+        expected_content_revision: i64,
+        new_markdown: String,
+        new_html: String,
+        new_excerpt: Option<String>,
+        candidates: FullTextMedia,
+        referrer_url: Option<String>,
+    ) -> Result<UpgradeFullTextOutcome, String> {
+        self.upgrade_article_full_text_inner(
+            auto_feed_id,
+            article_id,
+            expected_content_revision,
+            new_markdown,
+            new_html,
+            new_excerpt,
+            candidates,
             referrer_url,
             #[cfg(test)]
             None,
@@ -1057,7 +1095,7 @@ impl Database {
         new_markdown: String,
         new_html: String,
         new_excerpt: Option<String>,
-        pending_image_urls: Vec<String>,
+        candidates: FullTextMedia,
         referrer_url: Option<String>,
         #[cfg(test)] precompute_hook: Option<PrecomputeBarrierHook>,
     ) -> Result<UpgradeFullTextOutcome, String> {
@@ -1212,13 +1250,41 @@ impl Database {
             });
         }
 
+        // Only stage after the visible-text check. Dropping the future or a
+        // queued write drops the temporary files, including on a stale revision.
+        let FullTextMedia {
+            remote_urls,
+            inline,
+            ordered_urls,
+        } = candidates;
+        let root = self.media_root().to_owned();
+        let (staged, images) = if inline.is_empty() {
+            (None, Vec::new())
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let mut staged = StagedMedia::new(&root);
+                let images = inline
+                    .into_iter()
+                    .map(|p| staged.stage(p))
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok::<_, String>((Some(staged), images))
+            })
+            .await
+            .map_err(|e| format!("Media staging join failed: {e}"))??
+        };
+        let (cancelled, _keep_alive) = oneshot::channel::<()>();
+
         // P1-5: Phase 3 — fast millisecond-level SQLite write transaction: re-verify invariants
         // (`content_revision == expected`, `user_edited == 0`, zero highlights, and auto feed flags)
         // and apply pre-tokenized UPDATE + FTS INSERT with ZERO heavy CPU work on the writer thread.
         let now = Utc::now().timestamp_millis();
         self.run_write(move |conn| {
+            // Never acquire publication locks from a live SQLite transaction.
+            // Locals drop in reverse order: rollback SQLite, undo new SHA links,
+            // then release the file lock and the in-process mutex.
+            let published = staged.as_ref().map(StagedMedia::publish).transpose()?;
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin upgrade_article_full_text tx failed: {e}"))?;
 
             let meta_opt: Option<(i64, String, i64, i64, i64)> = tx
@@ -1334,18 +1400,32 @@ impl Database {
             .map_err(|e| format!("Clear stale article_pending_media failed: {e}"))?;
 
             let new_revision = current_revision + 1;
-            let valid_pending =
-                sanitize_image_candidate_urls(&pending_image_urls, MAX_IMAGES_PER_ARTICLE);
+            // Atomically attach any pre-cached local inline images (decoded from HTML `data:image/...`)
+            // inside the SAME transaction so the reader sees them immediately with zero broken-image flash.
+            for media in &images {
+                link_article_media_tx(&tx, &article_id, media, now)?;
+            }
+            tx.execute("DELETE FROM article_media_order WHERE article_id = ?1", [&article_id])
+                .map_err(|e| format!("Clear stale cover order: {e}"))?;
+            for (position, url) in ordered_urls.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO article_media_order(article_id, content_revision, position, original_url)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![article_id, new_revision, position as i64, url],
+                ).map_err(|e| format!("Persist media order: {e}"))?;
+            }
+
             insert_pending_media_rows_tx(
                 &tx,
                 &article_id,
                 new_revision,
-                &valid_pending,
+                &remote_urls,
                 referrer_url.as_deref(),
                 0,
                 now,
             )?;
 
+            refresh_ordered_cover(&tx, &article_id, new_revision)?;
             // Runtime GC only prunes DB rows; shared SHA-256 disk files are reclaimed exclusively at startup.
             let _ = prune_orphan_media_rows(&tx)?;
 
@@ -1361,8 +1441,21 @@ impl Database {
 
             let updated = load_article_detail_conn(&tx, &article_id)?
                 .ok_or_else(|| "Article missing after full-text upgrade".to_string())?;
+            for media in &images {
+                if updated.media_map.get(&media.original_url)
+                    .is_none_or(|asset| asset.sha256 != media.sha256)
+                {
+                    return Err("Incomplete inline media map".into());
+                }
+            }
+            if cancelled.is_closed() {
+                return Err("Full-text upgrade cancelled".into());
+            }
             tx.commit()
                 .map_err(|e| format!("Commit full-text upgrade failed: {e}"))?;
+            if let Some(guard) = published {
+                guard.commit();
+            }
 
             Ok(UpgradeFullTextOutcome {
                 article: updated,
@@ -1625,49 +1718,38 @@ impl Database {
         original_url: String,
         error_msg: String,
         permanent: bool,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let now_ms = Utc::now().timestamp_millis();
         let truncated_err: String = error_msg.trim().chars().take(400).collect();
         self.run_write(move |conn| {
-            if permanent {
-                conn.execute(
-                    "UPDATE article_pending_media
-                     SET attempt_count = ?4, next_retry_at = ?5, last_error = ?6
-                     WHERE article_id = ?1 AND content_revision = ?2 AND original_url = ?3",
-                    params![
-                        article_id,
-                        content_revision,
-                        original_url,
-                        MAX_MEDIA_RETRY_ATTEMPTS,
-                        i64::MAX / 2,
-                        truncated_err,
-                    ],
-                )
-                .map_err(|e| format!("Record permanent pending media failure failed: {e}"))?;
-                return Ok(());
-            }
-
-            let prev_attempts: Option<i64> = conn
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Begin pending failure: {e}"))?;
+            let prev: Option<i64> = tx
                 .query_row(
                     "SELECT attempt_count FROM article_pending_media
-                     WHERE article_id = ?1 AND content_revision = ?2 AND original_url = ?3",
+                 WHERE article_id = ?1 AND content_revision = ?2 AND original_url = ?3",
                     params![article_id, content_revision, original_url],
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|e| format!("Query pending media attempt_count failed: {e}"))?;
-
-            let Some(prev) = prev_attempts else {
-                return Ok(());
+                .map_err(|e| format!("Query pending attempts: {e}"))?;
+            let Some(prev) = prev else { return Ok(false) };
+            let attempts = if permanent {
+                MAX_MEDIA_RETRY_ATTEMPTS
+            } else {
+                prev.saturating_add(1).min(MAX_MEDIA_RETRY_ATTEMPTS)
             };
-            let next_attempts = prev.saturating_add(1).min(MAX_MEDIA_RETRY_ATTEMPTS);
-            let shift = next_attempts.saturating_sub(1).clamp(0, 8) as u32;
+            let shift = attempts.saturating_sub(1).clamp(0, 8) as u32;
             let delay_ms = 60_000_i64
                 .saturating_mul(1_i64 << shift)
                 .min(MAX_MEDIA_BACKOFF_MS);
-            let next_retry_at = now_ms.saturating_add(delay_ms);
-
-            conn.execute(
+            let retry = if permanent {
+                i64::MAX / 2
+            } else {
+                now_ms.saturating_add(delay_ms)
+            };
+            tx.execute(
                 "UPDATE article_pending_media
                  SET attempt_count = ?4, next_retry_at = ?5, last_error = ?6
                  WHERE article_id = ?1 AND content_revision = ?2 AND original_url = ?3",
@@ -1675,13 +1757,17 @@ impl Database {
                     article_id,
                     content_revision,
                     original_url,
-                    next_attempts,
-                    next_retry_at,
-                    truncated_err,
+                    attempts,
+                    retry,
+                    truncated_err
                 ],
             )
-            .map_err(|e| format!("Record transient pending media failure failed: {e}"))?;
-            Ok(())
+            .map_err(|e| format!("Record pending media failure: {e}"))?;
+            let changed = attempts == MAX_MEDIA_RETRY_ATTEMPTS
+                && refresh_ordered_cover(&tx, &article_id, content_revision)?;
+            tx.commit()
+                .map_err(|e| format!("Commit pending failure: {e}"))?;
+            Ok(changed)
         })
         .await
     }
@@ -1719,7 +1805,7 @@ impl Database {
                                    JOIN feeds f ON f.id = fe.feed_id
                                    WHERE fe.article_id = pm.article_id AND f.enabled = 1
                                )
-                             ORDER BY pm.next_retry_at ASC, pm.created_at ASC
+                             ORDER BY pm.next_retry_at ASC, pm.created_at ASC, pm.rowid ASC
                              LIMIT ?3",
                         )
                         .map_err(|e| format!("Prepare global pending media backfill failed: {e}"))?;
@@ -1755,7 +1841,7 @@ impl Database {
                                    JOIN feeds f ON f.id = fe.feed_id
                                    WHERE fe.article_id = pm.article_id AND fe.feed_id = ?3 AND f.enabled = 1
                                )
-                             ORDER BY pm.next_retry_at ASC, pm.created_at ASC
+                             ORDER BY pm.next_retry_at ASC, pm.created_at ASC, pm.rowid ASC
                              LIMIT ?4",
                         )
                         .map_err(|e| format!("Prepare enabled feed pending media backfill failed: {e}"))?;
@@ -1790,7 +1876,7 @@ impl Database {
                                    SELECT 1 FROM feed_entries fe
                                    WHERE fe.article_id = pm.article_id AND fe.feed_id = ?3
                                )
-                             ORDER BY pm.next_retry_at ASC, pm.created_at ASC
+                             ORDER BY pm.next_retry_at ASC, pm.created_at ASC, pm.rowid ASC
                              LIMIT ?4",
                         )
                         .map_err(|e| format!("Prepare manual feed pending media backfill failed: {e}"))?;
@@ -1849,37 +1935,7 @@ impl Database {
                 return Ok(false);
             }
 
-            tx.execute(
-                "INSERT OR IGNORE INTO media_assets (
-                    sha256, original_url, mime_type, byte_size, width, height,
-                    original_rel_path, preview_rel_path, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    media.sha256,
-                    media.original_url,
-                    media.mime_type,
-                    media.byte_size,
-                    media.width as i64,
-                    media.height as i64,
-                    media.original_rel_path,
-                    media.preview_rel_path,
-                    now,
-                ],
-            )
-            .map_err(|e| format!("Insert media_assets failed: {e}"))?;
-
-            tx.execute(
-                "INSERT OR REPLACE INTO article_media (article_id, original_url, sha256)
-                 VALUES (?1, ?2, ?3)",
-                params![article_id, media.original_url, media.sha256],
-            )
-            .map_err(|e| format!("Insert article_media failed: {e}"))?;
-
-            tx.execute(
-                "UPDATE articles SET lead_image_hash = COALESCE(lead_image_hash, ?2) WHERE id = ?1",
-                params![article_id, media.sha256],
-            )
-            .map_err(|e| format!("Update lead_image_hash failed: {e}"))?;
+            link_article_media_tx(&tx, &article_id, &media, now)?;
 
             tx.execute(
                 "DELETE FROM article_pending_media
@@ -1887,6 +1943,15 @@ impl Database {
                 params![article_id, expected_content_revision, media.original_url],
             )
             .map_err(|e| format!("Delete completed article_pending_media failed: {e}"))?;
+
+            // Legacy clips and summaries have no ranked full-text candidates.
+            tx.execute(
+                "UPDATE articles SET lead_image_hash = COALESCE(lead_image_hash, ?2)
+                 WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM article_media_order
+                 WHERE article_id = ?1 AND content_revision = ?3)",
+                params![article_id, media.sha256, expected_content_revision],
+            ).map_err(|e| format!("Update lead_image_hash failed: {e}"))?;
+            refresh_ordered_cover(&tx, &article_id, expected_content_revision)?;
 
             tx.commit()
                 .map_err(|e| format!("Commit attach media tx failed: {e}"))?;
@@ -3581,6 +3646,70 @@ impl Database {
     }
 }
 
+// Reserve the first choice while it is pending. Once exhausted, prefer
+// the earliest cached candidate, re-evaluating on each later arrival.
+fn refresh_ordered_cover(tx: &Connection, id: &str, revision: i64) -> Result<bool, String> {
+    let first: Option<Option<String>> = tx
+        .query_row(
+            "SELECT m.sha256 FROM article_media_order o
+         LEFT JOIN article_media m ON m.article_id=o.article_id AND m.original_url=o.original_url
+         LEFT JOIN article_pending_media p ON p.article_id=o.article_id
+           AND p.content_revision=o.content_revision AND p.original_url=o.original_url
+         WHERE o.article_id=?1 AND o.content_revision=?2
+           AND (m.sha256 IS NOT NULL OR (o.position = 0 AND p.attempt_count < ?3))
+         ORDER BY o.position LIMIT 1",
+            params![id, revision, MAX_MEDIA_RETRY_ATTEMPTS],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Read ordered cover: {e}"))?;
+    let Some(Some(sha)) = first else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE articles SET lead_image_hash=?3
+                WHERE id=?1 AND content_revision=?2 AND lead_image_hash IS NOT ?3",
+        params![id, revision, sha],
+    )
+    .map(|n| n > 0)
+    .map_err(|e| format!("Update ordered cover: {e}"))
+}
+
+fn link_article_media_tx(
+    tx: &Connection,
+    article_id: &str,
+    media: &CachedMedia,
+    now: i64,
+) -> Result<(), String> {
+    tx.execute(
+        "INSERT OR IGNORE INTO media_assets (
+            sha256, original_url, mime_type, byte_size, width, height,
+            original_rel_path, preview_rel_path, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            media.sha256,
+            media.original_url,
+            media.mime_type,
+            media.byte_size,
+            media.width as i64,
+            media.height as i64,
+            media.original_rel_path,
+            media.preview_rel_path,
+            now,
+        ],
+    )
+    .map_err(|e| format!("Insert media_assets failed: {e}"))?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO article_media (article_id, original_url, sha256)
+         VALUES (?1, ?2, ?3)",
+        params![article_id, media.original_url, media.sha256],
+    )
+    .map_err(|e| format!("Insert article_media failed: {e}"))?;
+
+    Ok(())
+}
+
 fn insert_pending_media_rows_tx(
     tx: &Connection,
     article_id: &str,
@@ -4363,7 +4492,14 @@ fn run_migrations(conn: &mut Connection) -> Result<(), String> {
         "ALTER TABLE feeds ADD COLUMN etag_source_url TEXT",
     )?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS article_pending_media (
+        "CREATE TABLE IF NOT EXISTS article_media_order (
+            article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+            content_revision INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            original_url TEXT NOT NULL,
+            PRIMARY KEY (article_id, content_revision, position)
+        );
+        CREATE TABLE IF NOT EXISTS article_pending_media (
             article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
             content_revision INTEGER NOT NULL,
             original_url TEXT NOT NULL,
@@ -5641,6 +5777,242 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn inline_upgrade_rollback_preserves_shared_sha_and_remote_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+
+        let (feed, _) = db
+            .create_feed(NewFeedRecord {
+                id: None,
+                url: "https://rev.example.com/rss.xml".into(),
+                canonical_feed_url: "https://rev.example.com/rss.xml".into(),
+                site_url: None,
+                title: "Rev Feed".into(),
+                description: String::new(),
+                folder: String::new(),
+                fetch_interval_min: 30,
+                fetch_full_text: false,
+            })
+            .await
+            .unwrap();
+
+        let inserted = db
+            .upsert_rss_item(
+                RssIngestArticle {
+                    feed_id: feed.id.clone(),
+                    guid: "rev-1".into(),
+                    original_url: "https://rev.example.com/post-1".into(),
+                    canonical_url: "https://rev.example.com/post-1".into(),
+                    title: "版本保护测试".into(),
+                    author: None,
+                    site_name: Some("Rev Feed".into()),
+                    published_at: None,
+                    excerpt: "短摘要".into(),
+                    content_markdown: "这是一段简短的 RSS 摘要。".into(),
+                    content_html: String::new(),
+                    clipped_at: Utc::now().timestamp_millis(),
+                    pending_image_urls: Vec::new(),
+                    referrer_url: None,
+                    initial_pending_retry_at: 0,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let RssUpsertOutcome::Inserted { article_id, .. } = inserted else {
+            panic!("expected insert");
+        };
+
+        use crate::media::{prepare_inline_image, sanitize_and_store_image, InlineBudget};
+
+        let png = |size| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::new(size, 8))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let shared =
+            sanitize_and_store_image(db.media_root(), &png(8), "https://cdn.site/shared").unwrap();
+        let shared_path = db.media_root().join(&shared.original_rel_path);
+        let original = std::fs::read(&shared_path).unwrap();
+        let candidates = || {
+            let inline = [8, 1500].map(|size| {
+                prepare_inline_image(&png(size), &mut InlineBudget::default()).unwrap()
+            });
+            let remote_urls = vec!["https://cdn.site/cover".to_string()];
+            let mut ordered_urls = remote_urls.clone();
+            ordered_urls.extend(inline.iter().map(|img| img.media.original_url.clone()));
+            FullTextMedia {
+                remote_urls,
+                inline: inline.into(),
+                ordered_urls,
+            }
+        };
+        let images = candidates();
+        let new_path = db
+            .media_root()
+            .join(&images.inline[1].media.original_rel_path);
+        let preview = db
+            .media_root()
+            .join(&images.inline[1].media.preview_rel_path);
+        let check = || {
+            assert_eq!(std::fs::read(&shared_path).unwrap(), original);
+            assert!(!new_path.exists() && !preview.exists());
+            for folder in ["originals", "previews"] {
+                let path = db.media_root().join(folder);
+                if path.exists() {
+                    assert!(std::fs::read_dir(path)
+                        .unwrap()
+                        .all(|p| p.unwrap().path() == shared_path));
+                }
+            }
+        };
+        let full = format!(
+            "{} ![](<https://cdn.site/cover>) ![](<{}>) ![](<{}>)",
+            "A complete body containing much more detail. ".repeat(20),
+            images.inline[0].media.original_url,
+            images.inline[1].media.original_url
+        );
+        let upgrade = |revision, markdown| {
+            db.upgrade_full_text_with_candidates(
+                None,
+                article_id.clone(),
+                revision,
+                markdown,
+                String::new(),
+                None,
+                candidates(),
+                None,
+            )
+        };
+        assert!(!upgrade(1, "short".into()).await.unwrap().upgraded);
+        check();
+
+        // Deterministically change the revision between snapshot and writer.
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let writer = db.clone();
+        let id = article_id.clone();
+        let md = full.clone();
+        let task = tokio::spawn(async move {
+            writer
+                .upgrade_article_full_text_inner(
+                    None,
+                    id,
+                    1,
+                    md,
+                    String::new(),
+                    None,
+                    images,
+                    None,
+                    Some(PrecomputeBarrierHook {
+                        entered_tx,
+                        release_rx,
+                    }),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let id = article_id.clone();
+        db.run_write(move |conn| {
+            conn.execute("UPDATE articles SET content_revision=2 WHERE id=?1", [id])
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+        release_tx.send(()).unwrap();
+        assert!(!task.await.unwrap().unwrap().upgraded);
+        check();
+
+        // Hold the writer until the upgrade has staged its files and queued
+        // the transaction. Dropping the requester must cancel publication.
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let blocker = db.clone();
+        let blocked = tokio::spawn(async move {
+            blocker
+                .run_write(move |_| {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        ready.await.unwrap();
+        let tx = db.inner.writer_tx.as_ref().unwrap();
+        let before = tx.capacity();
+        let writer = db.clone();
+        let id = article_id.clone();
+        let md = full.clone();
+        let images = candidates();
+        let queued = tokio::spawn(async move {
+            writer
+                .upgrade_full_text_with_candidates(
+                    None,
+                    id,
+                    2,
+                    md,
+                    String::new(),
+                    None,
+                    images,
+                    None,
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tx.capacity() == before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        blocked.await.unwrap();
+        db.run_write(|_| Ok(())).await.unwrap();
+        check();
+        assert_eq!(
+            db.get_article(article_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .content_revision,
+            2
+        );
+
+        // Deferred constraint fails at COMMIT, after original and preview publication.
+        db.run_write(|conn| conn.execute_batch("
+            CREATE TABLE rollback_test(id TEXT REFERENCES articles(id) DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER fail_upgrade AFTER UPDATE OF content_markdown ON articles
+            BEGIN INSERT INTO rollback_test VALUES ('missing'); END;
+        ").map_err(|e|e.to_string())).await.unwrap();
+        let err = upgrade(2, full.clone()).await.err().unwrap();
+        assert!(err.contains("Commit full-text upgrade failed"), "{err}");
+        check();
+        db.run_write(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_upgrade;")
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+        let accepted = upgrade(2, full).await.unwrap();
+        assert!(accepted.upgraded && new_path.exists() && preview.exists());
+        assert!(accepted.article.summary.lead_image_hash.is_none());
+        let mut cover = shared;
+        cover.original_url = "https://cdn.site/cover".into();
+        db.attach_media_to_article(article_id.clone(), 3, cover.clone())
+            .await
+            .unwrap();
+        let article = db.get_article(article_id).await.unwrap().unwrap();
+        assert_eq!(article.summary.lead_image_hash, Some(cover.sha256));
+    }
+
+    #[tokio::test]
     async fn content_revision_protects_highlights_fulltext_upgrade_media_and_startup_gc() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
@@ -5981,7 +6353,7 @@ mod tests {
                 pathological,
                 String::new(),
                 None,
-                Vec::new(),
+                FullTextMedia::default(),
                 None,
                 Some(PrecomputeBarrierHook {
                     entered_tx,

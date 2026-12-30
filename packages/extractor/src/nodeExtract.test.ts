@@ -6,6 +6,49 @@ import { chooseCodeFence, htmlToMarkdownWithImages } from "./markdown.js";
 import { parseSrcsetCandidates, pickBestSrcsetCandidate } from "./srcset.js";
 
 describe("nodeExtract (Defuddle + linkedom + unified Turndown)", () => {
+  it("keeps standalone extraction free of slots, table images and invalid hosts, capped at 30", () => {
+    const urls = Array.from({ length: 35 }, (_, i) => "https://cdn.site/real-" + i + ".png");
+    const html = `<html><body><article><h1>Standalone</h1>
+      <p>${"This article explains several different photographs in detail. ".repeat(12)}</p>
+      <table><tr><td>figure<img src="https://cdn.site/table.png"></td></tr></table>
+      <img src="https://bad.invalid/x"><img src="https://kuu-inline.invalid/${"a".repeat(32)}/${"0".repeat(38)}">
+      ${urls.map(url => `<p><img src="${url}"></p>`).join("")}</article></body></html>`;
+    const result = extractFullTextFromHtml(html, "https://blog.site/article");
+    expect(result.ok).toBe(true);
+    expect(result.slots).toBeUndefined();
+    expect(result.imageUrls).toEqual(urls.slice(0, 30));
+  });
+
+  it("prefers remote lazy candidates over inline placeholders and keeps inline-only images", () => {
+    const inline = "https://kuu-inline.invalid/" + "a".repeat(32) + "/" + "0".repeat(38);
+    const { document } = parseHTML(`<html><body>
+      <img data-src="${inline}" src="/a.png">
+      <img data-url="/b.png" src="${inline}">
+      <img data-echo="/c.png">
+      <img data-lazy-srcset="${inline} 2x, /d.png 1x">
+      <img data-url="${inline}"></body></html>`);
+    const result = htmlToMarkdownWithImages(document.body, {
+      rssFullText: true, slotPrefix: "KUU" + "1".repeat(32) + "X", baseUrl: "https://cdn.site",
+    });
+    expect(result.slots?.map(s => s.url)).toEqual([
+      "https://cdn.site/a.png", "https://cdn.site/b.png", "https://cdn.site/c.png",
+      "https://cdn.site/d.png", inline,
+    ]);
+  });
+
+  it("keeps only emitted image targets across list fences, prose and table cells", () => {
+    const token = "https://kuu-inline.invalid/" + "a".repeat(32) + "/" + "0".repeat(38);
+    const { document } = parseHTML(`<html><body>
+      <ul><li><pre><code>![sample](https://cdn.site/example.png)</code></pre></li></ul>
+      <p>![fake](https://cdn.site/prose.png)</p>
+      <img src="https://bad.invalid./x"><img src="https://cdn.site/real.png">
+      <table><tr><td>chart<img alt="按下 \` 键\\" src="${token}"></td></tr></table>
+    </body></html>`);
+    const result = htmlToMarkdownWithImages(document.body, { rssFullText: true });
+    expect(result.imageUrls).toEqual(["https://cdn.site/real.png", token]);
+    expect(result.markdown).toContain("按下 \\` 键\\\\]");
+  });
+
   it("strips blog nav/toc/footer and keeps clean prose, math, dynamic fences, and angle-bracket image URLs", () => {
     const html = `
       <!doctype html>
@@ -71,6 +114,13 @@ const formula = "$x + y$";
         </body>
       </html>
     `;
+
+    const bodyOnly = extractFullTextFromHtml(html, "https://example.com/posts/no-img", {
+      allowMetadataCover: false,
+    });
+    expect(bodyOnly.ok).toBe(true);
+    expect(bodyOnly.imageUrls).toEqual([]);
+    expect(bodyOnly.markdown).not.toContain("/og/hero");
 
     const res = extractFullTextFromHtml(html, "https://example.com/posts/no-img");
     expect(res.ok).toBe(true);

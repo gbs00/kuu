@@ -1,7 +1,6 @@
 use crate::db::{Database, MediaDownloadEligibility};
 use crate::models::{ArticleEventPayload, EVENT_ARTICLE_MEDIA_READY};
 use image::{DynamicImage, GenericImageView, ImageFormat};
-use rand::RngCore;
 use reqwest::header::{
     HeaderMap, HeaderValue, ACCEPT, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, REFERER,
     USER_AGENT,
@@ -22,6 +21,8 @@ use url::{Host, Url};
 
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024; // 5 MiB strict cap
 pub const MAX_HTTP_BODY_BYTES: usize = 5 * 1024 * 1024; // 5 MiB strict decompressed cap
+pub const MAX_FULLTEXT_RAW_HTML_BYTES: usize = 8 * 1024 * 1024; // 8 MiB raw full-text HTML cap (pre inline-image strip)
+pub const KUU_INLINE_MEDIA_HOST: &str = "kuu-inline.invalid";
 pub const MAX_URL_BYTES: usize = 2048;
 pub const MAX_IMAGES_PER_ARTICLE: usize = 30;
 pub const MAX_CLIP_IMAGES_PER_ARTICLE: usize = 60;
@@ -124,6 +125,35 @@ type InFlightKey = (String, i64, String);
 /// Shared URL sanitization, deduplication, and capping for image candidates
 /// (clip cap = 60, RSS cap = 30) so immediate download queues and `article_pending_media`
 /// always operate on the exact same validated URL list.
+pub fn is_kuu_inline_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    parsed
+        .host_str()
+        .map(|h| {
+            h.trim_end_matches('.')
+                .eq_ignore_ascii_case(KUU_INLINE_MEDIA_HOST)
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn is_remote_image_candidate(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > MAX_URL_BYTES {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.host_str().is_some_and(|host| {
+            let host = host.trim_end_matches('.');
+            host != "invalid" && !host.ends_with(".invalid")
+        })
+}
+
 pub fn sanitize_image_candidate_urls(urls: &[String], max_count: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -132,22 +162,7 @@ pub fn sanitize_image_candidate_urls(urls: &[String], max_count: usize) -> Vec<S
             break;
         }
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
-            continue;
-        }
-        let Ok(parsed) = Url::parse(trimmed) else {
-            continue;
-        };
-        if !matches!(parsed.scheme(), "http" | "https") {
-            continue;
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            continue;
-        }
-        if parsed.host_str().is_none() {
-            continue;
-        }
-        if seen.insert(trimmed.to_string()) {
+        if is_remote_image_candidate(trimmed) && seen.insert(trimmed.to_string()) {
             out.push(trimmed.to_string());
         }
     }
@@ -209,26 +224,38 @@ pub struct MediaCacheQueue {
     idle_notify: Arc<Notify>,
 }
 
+type MediaReady = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn media_notifier(app: Option<AppHandle>) -> MediaReady {
+    Arc::new(move |id| {
+        if let Some(handle) = &app {
+            let _ = handle.emit(
+                EVENT_ARTICLE_MEDIA_READY,
+                ArticleEventPayload {
+                    article_id: id.to_owned(),
+                },
+            );
+        }
+    })
+}
+
 impl MediaCacheQueue {
     pub fn new(db: Database, app_handle: Option<AppHandle>) -> Self {
-        Self::spawn_inner(db, app_handle, false)
+        Self::spawn_inner(db, media_notifier(app_handle), false)
     }
 
     #[cfg(test)]
-    pub(crate) fn new_allow_loopback_for_test(
-        db: Database,
-        app_handle: Option<AppHandle>,
-    ) -> Self {
-        Self::spawn_inner(db, app_handle, true)
+    pub(crate) fn new_allow_loopback_for_test(db: Database, app_handle: Option<AppHandle>) -> Self {
+        Self::spawn_inner(db, media_notifier(app_handle), true)
     }
 
-    fn spawn_inner(
-        db: Database,
-        app_handle: Option<AppHandle>,
-        allow_loopback_for_test: bool,
-    ) -> Self {
-        let (clip_tx, mut clip_rx) =
-            tokio_mpsc::channel::<InternalImageJob>(CLIP_QUEUE_CAPACITY);
+    #[cfg(test)]
+    pub(crate) fn notifying_queue_for_test(db: Database, notify: MediaReady) -> Self {
+        Self::spawn_inner(db, notify, true)
+    }
+
+    fn spawn_inner(db: Database, notify: MediaReady, allow_loopback_for_test: bool) -> Self {
+        let (clip_tx, mut clip_rx) = tokio_mpsc::channel::<InternalImageJob>(CLIP_QUEUE_CAPACITY);
         let (rss_tx, mut rss_rx) = tokio_mpsc::channel::<InternalImageJob>(RSS_QUEUE_CAPACITY);
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
         let active_jobs = Arc::new(AtomicUsize::new(0));
@@ -265,10 +292,10 @@ impl MediaCacheQueue {
                 };
 
                 let db_clone = db.clone();
-                let handle_clone = app_handle.clone();
+                let notify = notify.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    process_image_job(db_clone, handle_clone, internal_job, allow_loopback_for_test)
+                    process_image_job(db_clone, notify, internal_job, allow_loopback_for_test)
                         .await;
                 });
             }
@@ -482,7 +509,7 @@ fn is_permanent_media_error(err: &str) -> bool {
 
 async fn process_image_job(
     db: Database,
-    app_handle: Option<AppHandle>,
+    notify: MediaReady,
     mut internal_job: InternalImageJob,
     allow_loopback_for_test: bool,
 ) {
@@ -522,57 +549,51 @@ async fn process_image_job(
             }
         }
 
-        let download_res =
-            download_and_cache_image_inner(media_root.clone(), url.clone(), allow_loopback_for_test)
-                .await;
-        match download_res {
+        let download_res = download_and_cache_image_inner(
+            media_root.clone(),
+            url.clone(),
+            allow_loopback_for_test,
+        )
+        .await;
+        let (error, permanent) = match download_res {
             Ok(cached) => match db
                 .attach_media_to_article(article_id.clone(), expected_rev, cached)
                 .await
             {
                 Ok(true) => {
                     cached_any = true;
+                    internal_job.guard.release_url(&url);
+                    continue;
                 }
-                Ok(false) => {
-                    // Article was deleted or content_revision changed; abort stale job immediately
-                    // (`InFlightJobGuard::drop` releases all remaining keys cleanly).
-                    break;
-                }
-                Err(db_err) => {
-                    let _ = db
-                        .record_pending_media_failure(
-                            article_id.clone(),
-                            expected_rev,
-                            url.clone(),
-                            db_err,
-                            false,
-                        )
-                        .await;
-                }
+                Ok(false) => break,
+                Err(e) => (e, false),
             },
-            Err(err_msg) => {
-                let permanent = is_permanent_media_error(&err_msg);
-                let _ = db
-                    .record_pending_media_failure(
-                        article_id.clone(),
-                        expected_rev,
-                        url.clone(),
-                        err_msg,
-                        permanent,
-                    )
-                    .await;
+            Err(e) => {
+                let permanent = is_permanent_media_error(&e);
+                (e, permanent)
             }
+        };
+        if db
+            .record_pending_media_failure(
+                article_id.clone(),
+                expected_rev,
+                url.clone(),
+                error,
+                permanent,
+            )
+            .await
+            .unwrap_or(false)
+        {
+            // The cover promotion is committed. Do not delay its event behind
+            // another download. Retain the final batch refresh as well.
+            notify(&article_id);
+            cached_any = true;
         }
         internal_job.guard.release_url(&url);
     }
 
     if cached_any {
-        if let Some(ref handle) = app_handle {
-            let _ = handle.emit(
-                EVENT_ARTICLE_MEDIA_READY,
-                ArticleEventPayload { article_id },
-            );
-        }
+        notify(&article_id);
     }
 }
 
@@ -595,7 +616,7 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 || o[0] >= 240
                 || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || is_fake_ip(v4)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -612,7 +633,11 @@ pub fn is_forbidden_ip(ip: IpAddr) -> bool {
                 );
                 return is_forbidden_ip(IpAddr::V4(v4));
             }
-            // NAT64 well-known prefix 64:ff9b::/96
+            // NAT64: block all RFC 8215 local-use 64:ff9b:1::/48.
+            // For well-known 64:ff9b::/96 recurse on the embedded IPv4.
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+                return true;
+            }
             if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
                 let v4 = Ipv4Addr::new(
                     (segs[6] >> 8) as u8,
@@ -689,6 +714,8 @@ pub fn validate_public_http_url(raw_url: &str) -> Result<Url, String> {
         || normalized_host.ends_with(".localhost")
         || normalized_host == "local"
         || normalized_host.ends_with(".local")
+        || normalized_host == "invalid"
+        || normalized_host.ends_with(".invalid")
     {
         return Err(format!("Blocked private/local host: {normalized_host}"));
     }
@@ -723,10 +750,375 @@ pub fn validate_public_http_url(raw_url: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
+fn is_fake_ip(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [198, 18 | 19, _, _])
+}
+
+fn is_eligible_fake_ip_domain(normalized_ascii_host: &str) -> bool {
+    let Some((_, tld)) = normalized_ascii_host.rsplit_once('.') else {
+        return false;
+    };
+    normalized_ascii_host.len() <= 253
+        && tld.len() >= 2
+        && !tld.bytes().all(|c| c.is_ascii_digit())
+        && !matches!(
+            tld,
+            "localhost"
+                | "local"
+                | "invalid"
+                | "internal"
+                | "arpa"
+                | "lan"
+                | "localdomain"
+                | "corp"
+                | "home"
+                | "intranet"
+                | "private"
+                | "test"
+                | "example"
+        )
+        && normalized_ascii_host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct QualifiedUtun {
+    name: String,
+    local_ip: Ipv4Addr,
+}
+
+#[derive(Default)]
+struct InterfaceSnapshot {
+    forbidden_local_v4: HashSet<Ipv4Addr>,
+    qualified_utuns: Vec<QualifiedUtun>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct InterfaceRow {
+    name: String,
+    up: bool,
+    running: bool,
+    point_to_point: bool,
+    addr: Option<Ipv4Addr>,
+    dst: Option<Ipv4Addr>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn classify_interfaces(rows: impl IntoIterator<Item = InterfaceRow>) -> InterfaceSnapshot {
+    let mut forbidden_local_v4 = HashSet::new();
+    let mut local_ip_owners = std::collections::HashMap::<Ipv4Addr, HashSet<String>>::new();
+    let mut candidates = HashSet::new();
+    // Include down interfaces and point-to-point peers even when they aren't candidates.
+    for row in rows {
+        if row.point_to_point {
+            if let Some(dst) = row.dst {
+                forbidden_local_v4.insert(dst);
+            }
+        }
+        let Some(local_ip) = row.addr else { continue };
+        forbidden_local_v4.insert(local_ip);
+        local_ip_owners
+            .entry(local_ip)
+            .or_default()
+            .insert(row.name.clone());
+        if row.up
+            && row.running
+            && row.point_to_point
+            && is_fake_ip(local_ip)
+            && row
+                .name
+                .strip_prefix("utun")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            candidates.insert(QualifiedUtun {
+                name: row.name,
+                local_ip,
+            });
+        }
+    }
+    // Only the completed owner map can disambiguate a source shared by two interfaces.
+    let qualified_utuns = candidates
+        .into_iter()
+        .filter(|tun| {
+            let owners = &local_ip_owners[&tun.local_ip];
+            owners.len() == 1 && owners.contains(&tun.name)
+        })
+        .collect();
+    InterfaceSnapshot {
+        forbidden_local_v4,
+        qualified_utuns,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn interface_snapshot() -> Result<InterfaceSnapshot, String> {
+    struct List(*mut libc::ifaddrs);
+    impl Drop for List {
+        fn drop(&mut self) {
+            // SAFETY: sole owner of the non-null list returned on success.
+            unsafe { libc::freeifaddrs(self.0) }
+        }
+    }
+
+    // SAFETY: caller supplies a nullable address from the live getifaddrs list.
+    unsafe fn ipv4(addr: *const libc::sockaddr) -> Option<Ipv4Addr> {
+        if addr.is_null()
+            || (*addr).sa_family != libc::AF_INET as libc::sa_family_t
+            || ((*addr).sa_len as usize) < std::mem::size_of::<libc::sockaddr_in>()
+        {
+            return None;
+        }
+        let sin = addr.cast::<libc::sockaddr_in>().read_unaligned();
+        Some(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
+    }
+
+    let mut head = std::ptr::null_mut();
+    // SAFETY: getifaddrs initializes head on success. All borrowed fields are read
+    // before List drops. Only owned names and copied addresses leave this block.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return Err(format!(
+                "getifaddrs failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if head.is_null() {
+            return Err("Empty getifaddrs list".into());
+        }
+        let list = List(head);
+        let mut ptr = list.0;
+        let mut rows = Vec::new();
+        while let Some(row) = ptr.as_ref() {
+            ptr = row.ifa_next;
+            if row.ifa_name.is_null() {
+                return Err("Missing interface name".into());
+            }
+            let name = std::ffi::CStr::from_ptr(row.ifa_name)
+                .to_str()
+                .map_err(|_| "Invalid interface name")?
+                .to_owned();
+            let has = |flag: libc::c_int| row.ifa_flags & (flag as libc::c_uint) != 0;
+            let point_to_point = has(libc::IFF_POINTOPOINT);
+            rows.push(InterfaceRow {
+                name,
+                up: has(libc::IFF_UP),
+                running: has(libc::IFF_RUNNING),
+                point_to_point,
+                addr: ipv4(row.ifa_addr),
+                dst: if point_to_point {
+                    ipv4(row.ifa_dstaddr)
+                } else {
+                    None
+                },
+            });
+        }
+        Ok(classify_interfaces(rows))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn interface_snapshot() -> Result<InterfaceSnapshot, String> {
+    Ok(InterfaceSnapshot::default())
+}
+
+// UDP connect + local_addr checks kernel source selection consistency only.
+// It sends no payload and does not prove the outgoing interface index.
+fn probe_kernel_source_ipv4(target: Ipv4Addr, port: u16) -> Result<Ipv4Addr, String> {
+    let failure = |e| format!("Kernel source probe failed: {e}");
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(failure)?;
+    socket.connect((target, port)).map_err(failure)?;
+    match socket.local_addr().map_err(failure)?.ip() {
+        IpAddr::V4(ip) => Ok(ip),
+        _ => Err("Unexpected IPv6 source for IPv4 probe".into()),
+    }
+}
+
+#[derive(Debug)]
+struct ValidatedResolution {
+    host: String,
+    addrs: Vec<SocketAddr>,
+    verified_tun: Option<QualifiedUtun>,
+}
+
+fn validate_resolution(
+    url: &Url,
+    addrs: Vec<SocketAddr>,
+    allow_loopback_for_test: bool,
+    is_macos: bool,
+    snapshot: impl FnOnce() -> Result<InterfaceSnapshot, String>,
+    probe: impl Fn(Ipv4Addr, u16) -> Result<Ipv4Addr, String>,
+) -> Result<ValidatedResolution, String> {
+    let host = url.host_str().ok_or("URL missing host")?.to_owned();
+    if addrs.is_empty() {
+        return Err(format!("No DNS records for host {host}"));
+    }
+    let mut fake = Vec::new();
+    for addr in &addrs {
+        // Never unwrap an IPv6 embedding for the exception.
+        match addr.ip() {
+            IpAddr::V4(ip) if is_fake_ip(ip) => fake.push((ip, addr.port())),
+            ip if cfg!(test) && allow_loopback_for_test && ip.is_loopback() => (),
+            ip if is_forbidden_ip(ip) => {
+                return Err(format!("Blocked non-public IP {ip} for host {host}"))
+            }
+            _ => (),
+        }
+    }
+    if fake.is_empty() {
+        return Ok(ValidatedResolution {
+            host,
+            addrs,
+            verified_tun: None,
+        });
+    }
+    if !is_macos
+        || !matches!(url.host(), Some(Host::Domain(_)))
+        || !is_eligible_fake_ip_domain(&host)
+        || fake.len() != addrs.len()
+        || fake
+            .iter()
+            .any(|(ip, _)| matches!(ip.octets(), [198, 18, 0, 0 | 1] | [198, 19, 255, 255]))
+    {
+        return Err(format!("Blocked ineligible Fake-IP resolution for {host}"));
+    }
+    let snapshot = snapshot().map_err(|e| format!("TUN snapshot unavailable: {e}"))?;
+    if fake
+        .iter()
+        .any(|(ip, _)| snapshot.forbidden_local_v4.contains(ip))
+    {
+        return Err(format!("Blocked local interface or peer for {host}"));
+    }
+    if snapshot.qualified_utuns.is_empty() {
+        return Err("No qualified utun available".into());
+    }
+    let mut matched = None;
+    for (target, port) in fake {
+        let source = probe(target, port).map_err(|e| format!("TUN source unavailable: {e}"))?;
+        let tun = snapshot
+            .qualified_utuns
+            .iter()
+            .find(|tun| tun.local_ip == source)
+            .ok_or("Source does not match a qualified utun")?;
+        if matched.is_some_and(|prev| prev != tun) {
+            return Err("Inconsistent utun sources".into());
+        }
+        matched = Some(tun);
+    }
+    Ok(ValidatedResolution {
+        host,
+        addrs,
+        verified_tun: matched.cloned(),
+    })
+}
+
+struct RejectFallbackDnsResolver;
+
+impl reqwest::dns::Resolve for RejectFallbackDnsResolver {
+    fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async { Err("DNS override miss".into()) })
+    }
+}
+
+fn retryable_transport_error(error: &reqwest::Error) -> bool {
+    use std::error::Error;
+    if error.is_builder()
+        || error.is_redirect()
+        || error.is_decode()
+        || error.is_body()
+        || error.is_status()
+    {
+        return false;
+    }
+    if error.is_connect() || error.is_timeout() {
+        return true;
+    }
+    // A generic request error can also be a protocol error. Require an
+    // underlying I/O failure before retrying a pre-header request.
+    if error.is_request() {
+        let mut source = error.source();
+        while let Some(cause) = source {
+            if cause.is::<std::io::Error>() {
+                return true;
+            }
+            source = cause.source();
+        }
+    }
+    false
+}
+
+async fn send_validated(
+    current: &Url,
+    headers: HeaderMap,
+    resolution: ValidatedResolution,
+    deadline: tokio::time::Instant,
+) -> Result<reqwest::Response, String> {
+    if current.host_str() != Some(resolution.host.as_str()) {
+        return Err("Blocked HTTP host mismatch after DNS validation".into());
+    }
+    let attempts = build_address_family_attempts(&resolution.addrs);
+    let mut last_error = "No resolved addresses".to_string();
+    for (i, family_addrs) in attempts.iter().enumerate() {
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .dns_resolver(Arc::new(RejectFallbackDnsResolver))
+            .resolve_to_addrs(&resolution.host, family_addrs)
+            .default_headers(headers.clone());
+
+        // TCB: only for verified macOS 198.18/15 utun answers, trust the local
+        // TUN proxy for real upstream DNS and private-network isolation. IP_BOUND_IF
+        // plus the source bind constrains TCP and narrows (cannot eliminate) switch
+        // races. Ordinary requests retain the original SSRF policy.
+        #[cfg(target_os = "macos")]
+        let builder = if let Some(ref tun) = resolution.verified_tun {
+            builder
+                .interface(&tun.name)
+                .local_address(IpAddr::V4(tun.local_ip))
+        } else {
+            builder
+        };
+        #[cfg(not(target_os = "macos"))]
+        if resolution.verified_tun.is_some() {
+            return Err("Blocked unsupported TUN binding".into());
+        }
+
+        let client = builder
+            .build()
+            .map_err(|e| format!("HTTP client build error: {e}"))?;
+        let now = tokio::time::Instant::now();
+        let header_deadline = if i == 0 && attempts.len() > 1 {
+            now + Duration::from_secs(10).min(deadline.saturating_duration_since(now) / 2)
+        } else {
+            deadline
+        };
+        // Only transport failures before headers can retry. The outer timeout
+        // continues to bound all redirects and the entire body stream.
+        match tokio::time::timeout_at(header_deadline, client.get(current.clone()).send()).await {
+            Ok(Ok(response)) => return Ok(response),
+            Ok(Err(e)) if retryable_transport_error(&e) => {
+                last_error = format!("HTTP request failed: {e}")
+            }
+            Ok(Err(e)) => return Err(format!("HTTP request failed: {e}")),
+            Err(_) => last_error = "HTTP response headers timed out".into(),
+        }
+        if resolution.verified_tun.is_some() {
+            break;
+        }
+    }
+    Err(last_error)
+}
+
 async fn resolve_and_validate_url(
     url: &Url,
     allow_loopback_for_test: bool,
-) -> Result<(String, Vec<SocketAddr>), String> {
+) -> Result<ValidatedResolution, String> {
     let host = url
         .host_str()
         .ok_or_else(|| "URL missing host".to_string())?
@@ -739,6 +1131,8 @@ async fn resolve_and_validate_url(
             || lower.ends_with(".localhost")
             || lower == "local"
             || lower.ends_with(".local")
+            || lower == "invalid"
+            || lower.ends_with(".invalid")
         {
             return Err(format!("Blocked private host: {host}"));
         }
@@ -759,20 +1153,14 @@ async fn resolve_and_validate_url(
         .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
         .collect();
 
-    if addrs.is_empty() {
-        return Err(format!("No DNS records for host {host}"));
-    }
-
-    for addr in &addrs {
-        if allow_loopback_for_test && addr.ip().is_loopback() {
-            continue;
-        }
-        if is_forbidden_ip(addr.ip()) {
-            return Err(format!("Blocked non-public IP {} for host {host}", addr.ip()));
-        }
-    }
-
-    Ok((lookup_target.to_string(), addrs))
+    validate_resolution(
+        url,
+        addrs,
+        allow_loopback_for_test,
+        cfg!(target_os = "macos"),
+        interface_snapshot,
+        probe_kernel_source_ipv4,
+    )
 }
 
 /// Strictly sends fixed origin-only Referers ONLY to known anti-hotlink CDNs.
@@ -818,15 +1206,54 @@ fn urls_match_conditional_target(current: &Url, target: &Url) -> bool {
         && current.query() == target.query()
 }
 
+/// Partitions already-SSRF-validated socket addresses into IPv4-first, then IPv6 groups.
+/// On dual-stack hosts where IPv6 resets during TLS handshake (common behind ISP/VPN routes),
+/// attempting validated IPv4 addresses first avoids spurious failures while preserving full
+/// fallback to validated IPv6 addresses when IPv4 is unavailable or fails at transport level.
+fn build_address_family_attempts(addrs: &[SocketAddr]) -> Vec<Vec<SocketAddr>> {
+    let v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+    let v6: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv6()).collect();
+    let mut attempts = Vec::with_capacity(2);
+    if !v4.is_empty() {
+        attempts.push(v4);
+    }
+    if !v6.is_empty() {
+        attempts.push(v6);
+    }
+    attempts
+}
+
 async fn fetch_http_bytes_inner(
     raw_url: &str,
     opts: SafeHttpOptions,
     allow_loopback_for_test: bool,
 ) -> Result<SafeHttpResponse, String> {
+    fetch_with_hops(
+        raw_url,
+        opts,
+        allow_loopback_for_test,
+        |url, headers, deadline| async move {
+            let resolution = resolve_and_validate_url(&url, allow_loopback_for_test).await?;
+            send_validated(&url, headers, resolution, deadline).await
+        },
+    )
+    .await
+}
+
+async fn fetch_with_hops<F>(
+    raw_url: &str,
+    opts: SafeHttpOptions,
+    allow_loopback_for_test: bool,
+    mut send_hop: impl FnMut(Url, HeaderMap, tokio::time::Instant) -> F,
+) -> Result<SafeHttpResponse, String>
+where
+    F: std::future::Future<Output = Result<reqwest::Response, String>>,
+{
+    let deadline = tokio::time::Instant::now() + TOTAL_FETCH_TIMEOUT;
     let max_bytes = if opts.max_bytes == 0 {
         MAX_HTTP_BODY_BYTES
     } else {
-        opts.max_bytes.min(MAX_HTTP_BODY_BYTES)
+        opts.max_bytes.min(MAX_FULLTEXT_RAW_HTML_BYTES)
     };
 
     let mut current = if allow_loopback_for_test {
@@ -846,9 +1273,6 @@ async fn fetch_http_bytes_inner(
     };
 
     for _hop in 0..=MAX_REDIRECTS {
-        let (resolve_host, addrs) =
-            resolve_and_validate_url(&current, allow_loopback_for_test).await?;
-
         let mut headers = HeaderMap::new();
         headers.insert(
             USER_AGENT,
@@ -894,21 +1318,7 @@ async fn fetch_http_bytes_inner(
             }
         }
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(TOTAL_FETCH_TIMEOUT)
-            .resolve_to_addrs(&resolve_host, &addrs)
-            .default_headers(headers)
-            .build()
-            .map_err(|e| format!("HTTP client build error: {e}"))?;
-
-        let mut resp = client
-            .get(current.clone())
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+        let mut resp = send_hop(current.clone(), headers, deadline).await?;
 
         // CRITICAL: Check 304 Not Modified BEFORE `is_redirection()` (304 is in 300..400)!
         // Reject HTTP 304 unless conditional validators were actually sent on this hop.
@@ -1043,70 +1453,263 @@ async fn fetch_image_bytes_inner(
     }
 }
 
-/// Atomically writes content-addressed media bytes via a same-directory exclusive temp file
-/// (`create_new` + `write_all` + `sync_all` + `hard_link`/`rename`), preventing concurrent
-/// workers or readers from ever observing half-written files.
-fn write_file_atomic_exclusive(target_path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if target_path.exists() {
-        return Ok(());
-    }
-    let parent = target_path
-        .parent()
-        .ok_or_else(|| "Media target path missing parent directory".to_string())?;
-    let file_name = target_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("media");
+// Remote and inline re-encodes share this bound. Keep the permit in the
+// blocking closure so dropping the async caller cannot bypass the limit.
+static MEDIA_CPU: Semaphore = Semaphore::const_new(GLOBAL_MEDIA_CONCURRENCY);
 
-    let mut rand_bytes = [0u8; 8];
-    rand::rngs::OsRng.fill_bytes(&mut rand_bytes);
-    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", hex::encode(rand_bytes)));
+pub(crate) async fn run_media_cpu<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = MEDIA_CPU.acquire().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|e| format!("Media worker join error: {e}"))?
+}
 
-    let mut tmp_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)
-        .map_err(|e| format!("Create temp media file failed: {e}"))?;
-    if let Err(e) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
-        drop(tmp_file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Write/sync temp media file failed: {e}"));
-    }
-    drop(tmp_file);
+pub(crate) struct InlineBudget {
+    pub pixels: u64,
+    pub attempts: usize,
+    pub output_bytes: usize,
+}
 
-    match fs::hard_link(&tmp_path, target_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&tmp_path);
-            Ok(())
+impl Default for InlineBudget {
+    fn default() -> Self {
+        Self {
+            pixels: 2 * MAX_IMAGE_PIXELS,
+            attempts: MAX_IMAGES_PER_ARTICLE,
+            output_bytes: 20 * 1024 * 1024,
         }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = fs::remove_file(&tmp_path);
-            Ok(())
+    }
+}
+
+pub(crate) struct PreparedImage {
+    pub media: CachedMedia,
+    original: Vec<u8>,
+    preview: Option<Vec<u8>>,
+}
+
+// Created in document order by the Markdown pass. Only the remote partition
+// is passed to the queue and pending table.
+#[derive(Default)]
+pub(crate) struct FullTextMedia {
+    pub remote_urls: Vec<String>,
+    pub inline: Vec<PreparedImage>,
+    pub ordered_urls: Vec<String>,
+}
+
+struct StagedFile {
+    temp: PathBuf,
+    target: PathBuf,
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.temp);
+    }
+}
+
+pub(crate) struct StagedMedia {
+    root: PathBuf,
+    files: Vec<StagedFile>,
+}
+
+impl StagedMedia {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            files: Vec::new(),
         }
-        Err(_) => {
-            // Fallback to atomic POSIX rename if hard_link is unsupported by filesystem
-            match fs::rename(&tmp_path, target_path) {
-                Ok(()) => Ok(()),
-                Err(rename_err) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    if target_path.exists() {
-                        Ok(())
-                    } else {
-                        Err(format!("Publish media file failed: {rename_err}"))
+    }
+
+    pub fn stage(&mut self, prepared: PreparedImage) -> Result<CachedMedia, String> {
+        let media = prepared.media;
+        self.write_temp(self.root.join(&media.original_rel_path), &prepared.original)?;
+        if let Some(bytes) = prepared.preview {
+            self.write_temp(self.root.join(&media.preview_rel_path), &bytes)?;
+        }
+        Ok(media)
+    }
+
+    fn write_temp(&mut self, target: PathBuf, bytes: &[u8]) -> Result<(), String> {
+        let parent = target.parent().ok_or("Missing media parent")?;
+        fs::create_dir_all(parent).map_err(|e| format!("Create media directory: {e}"))?;
+        let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)
+            .map_err(|e| format!("Create temp media file failed: {e}"))?;
+        self.files.push(StagedFile { temp, target });
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| format!("Write/sync temp media file failed: {e}"))
+    }
+
+    // Global order: process mutex -> media file lock -> SQLite BEGIN IMMEDIATE.
+    // Inline callers retain this guard until commit or rollback. Remote callers
+    // commit publication and release both locks BEFORE enqueueing a DB write.
+    pub fn publish(&self) -> Result<PublishedMedia, String> {
+        self.publish_with(|src, dst| fs::hard_link(src, dst))
+    }
+
+    fn publish_with(
+        &self,
+        link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    ) -> Result<PublishedMedia, String> {
+        static PUBLICATION: Mutex<()> = Mutex::new(());
+        let local = PUBLICATION
+            .lock()
+            .map_err(|_| "Media publication lock poisoned")?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.root.join(".media-publish.lock"))
+            .map_err(|e| format!("Open media publication lock: {e}"))?;
+        lock.lock()
+            .map_err(|e| format!("Acquire media publication lock: {e}"))?;
+        let mut guard = PublishedMedia {
+            _file: lock,
+            _local: local,
+            created: Vec::new(),
+        };
+        for file in &self.files {
+            match link(&file.temp, &file.target) {
+                Ok(()) => guard.created.push(file.target.clone()),
+                Err(e) if link_unavailable(&e) || e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if file
+                        .publish_or_repair()
+                        .map_err(|e| format!("Publish media file failed: {e}"))?
+                    {
+                        guard.created.push(file.target.clone());
                     }
                 }
+                Err(e) => return Err(format!("Publish media file failed: {e}")),
+            }
+        }
+        Ok(guard)
+    }
+}
+
+impl StagedFile {
+    // Both publication locks are held. The staged file is already synced in
+    // the target directory. Never expose a partial copy under a SHA name.
+    // Only an absent target is owned by this transaction. A repaired path
+    // may already have committed readers and must survive rollback.
+    fn publish_or_repair(&self) -> std::io::Result<bool> {
+        use std::io::{Error, ErrorKind, Read};
+        let created = match fs::symlink_metadata(&self.target) {
+            Err(e) if e.kind() == ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.is_file() => return Err(Error::other("Non-regular media target")),
+            Ok(meta) => {
+                let mut expected = fs::File::open(&self.temp)?;
+                let len = expected.metadata()?.len();
+                if meta.len() == len {
+                    let mut options = OpenOptions::new();
+                    options.read(true);
+                    #[cfg(target_os = "macos")]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.custom_flags(libc::O_NOFOLLOW);
+                    }
+                    let mut actual = options.open(&self.target)?;
+                    let mut left = len;
+                    let mut a = [0; 16384];
+                    let mut b = [0; 16384];
+                    while left > 0 {
+                        let n = left.min(a.len() as u64) as usize;
+                        expected.read_exact(&mut a[..n])?;
+                        actual.read_exact(&mut b[..n])?;
+                        if a[..n] != b[..n] {
+                            break;
+                        }
+                        left -= n as u64;
+                    }
+                    if left == 0 && actual.read(&mut b[..1])? == 0 {
+                        return Ok(false);
+                    }
+                }
+                false
+            }
+        };
+        fs::rename(&self.temp, &self.target)?;
+        Ok(created)
+    }
+}
+
+fn link_unavailable(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{CrossesDevices, PermissionDenied, Unsupported};
+    #[cfg(target_os = "macos")]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::EOPNOTSUPP | libc::ENOTSUP | libc::EXDEV | libc::EPERM)
+    ) {
+        return true;
+    }
+    matches!(err.kind(), Unsupported | CrossesDevices | PermissionDenied)
+}
+
+pub(crate) struct PublishedMedia {
+    // Drop runs rollback first, then releases the file lock and finally the mutex.
+    _file: fs::File,
+    _local: std::sync::MutexGuard<'static, ()>,
+    created: Vec<PathBuf>,
+}
+
+impl PublishedMedia {
+    pub fn commit(mut self) {
+        self.created.clear();
+    }
+}
+
+impl Drop for PublishedMedia {
+    fn drop(&mut self) {
+        for path in &self.created {
+            if let Err(e) = fs::remove_file(path) {
+                eprintln!("[kuu] Media rollback failed: {e}");
             }
         }
     }
 }
 
-/// Decodes raw bytes with pixel-budget guard, strips ALL EXIF/XMP/IPTC metadata via clean re-encode,
-/// and creates a width+height bounded preview (also capped <= 5 MiB).
 pub fn sanitize_and_store_image(
     media_root: &Path,
     raw_bytes: &[u8],
     original_url: &str,
 ) -> Result<CachedMedia, String> {
+    let prepared = prepare_image(raw_bytes, original_url, &mut InlineBudget::default())?;
+    let mut staged = StagedMedia::new(media_root);
+    let media = staged.stage(prepared)?;
+    staged.publish()?.commit();
+    Ok(media)
+}
+
+pub(crate) fn prepare_inline_image(
+    raw: &[u8],
+    budget: &mut InlineBudget,
+) -> Result<PreparedImage, String> {
+    let mut prepared = prepare_image(raw, "", budget)?;
+    prepared.media.original_url = format!(
+        "https://{KUU_INLINE_MEDIA_HOST}/sha256/{}",
+        prepared.media.sha256
+    );
+    Ok(prepared)
+}
+
+fn prepare_image(
+    raw_bytes: &[u8],
+    original_url: &str,
+    budget: &mut InlineBudget,
+) -> Result<PreparedImage, String> {
+    budget.attempts = budget
+        .attempts
+        .checked_sub(1)
+        .ok_or("Image attempt budget exhausted")?;
     if raw_bytes.is_empty() {
         return Err("Empty image payload".to_string());
     }
@@ -1138,6 +1741,10 @@ pub fn sanitize_and_store_image(
         ));
     }
 
+    budget.pixels = budget
+        .pixels
+        .checked_sub(total_pixels)
+        .ok_or("Cumulative image pixel budget exhausted")?;
     let decoded = image::load_from_memory_with_format(raw_bytes, guessed)
         .map_err(|e| format!("Failed decoding image: {e}"))?;
     let (width, height) = decoded.dimensions();
@@ -1151,15 +1758,8 @@ pub fn sanitize_and_store_image(
 
     let sha256 = hex::encode(Sha256::digest(&clean_bytes));
 
-    let originals_dir = media_root.join("originals");
-    let previews_dir = media_root.join("previews");
-    fs::create_dir_all(&originals_dir).map_err(|e| format!("mkdir originals failed: {e}"))?;
-    fs::create_dir_all(&previews_dir).map_err(|e| format!("mkdir previews failed: {e}"))?;
-
     let orig_rel = format!("originals/{sha256}.{ext}");
-    let orig_abs = media_root.join(&orig_rel);
-    write_file_atomic_exclusive(&orig_abs, &clean_bytes)?;
-
+    let mut preview = None;
     // Cap BOTH preview width and height (blocks 1400x8000 tall-strip memory spikes)
     let preview_rel = if width > PREVIEW_MAX_WIDTH || height > PREVIEW_MAX_HEIGHT {
         let preview_img = decoded.resize(
@@ -1172,14 +1772,18 @@ pub fn sanitize_and_store_image(
             return Err("Encoded preview image exceeded 5 MiB limit".to_string());
         }
         let rel = format!("previews/{sha256}.{prev_ext}");
-        let abs = media_root.join(&rel);
-        write_file_atomic_exclusive(&abs, &preview_bytes)?;
+        preview = Some(preview_bytes);
         rel
     } else {
         orig_rel.clone()
     };
 
-    Ok(CachedMedia {
+    let written = clean_bytes.len() + preview.as_ref().map_or(0, Vec::len);
+    budget.output_bytes = budget
+        .output_bytes
+        .checked_sub(written)
+        .ok_or("Cumulative image output budget exhausted")?;
+    let media = CachedMedia {
         sha256,
         original_url: original_url.to_string(),
         mime_type: mime_type.to_string(),
@@ -1188,7 +1792,20 @@ pub fn sanitize_and_store_image(
         height,
         original_rel_path: orig_rel,
         preview_rel_path: preview_rel,
+    };
+    Ok(PreparedImage {
+        media,
+        original: clean_bytes,
+        preview,
     })
+}
+
+#[cfg(test)]
+fn sanitize_and_store_inline_image(root: &Path, raw: &[u8]) -> Result<CachedMedia, String> {
+    let mut staged = StagedMedia::new(root);
+    let media = staged.stage(prepare_inline_image(raw, &mut InlineBudget::default())?)?;
+    staged.publish()?.commit();
+    Ok(media)
 }
 
 fn encode_clean_image(
@@ -1215,11 +1832,7 @@ async fn download_and_cache_image_inner(
     allow_loopback_for_test: bool,
 ) -> Result<CachedMedia, String> {
     let raw_bytes = fetch_image_bytes_inner(&image_url, allow_loopback_for_test).await?;
-    tokio::task::spawn_blocking(move || {
-        sanitize_and_store_image(&media_root, &raw_bytes, &image_url)
-    })
-    .await
-    .map_err(|e| format!("Media worker join error: {e}"))?
+    run_media_cpu(move || sanitize_and_store_image(&media_root, &raw_bytes, &image_url)).await
 }
 
 pub async fn download_and_cache_image(
@@ -1307,31 +1920,162 @@ pub fn read_cached_media_bytes(
     Err("Media asset not found".to_string())
 }
 
-/// Startup-only disk garbage collector called exclusively inside `Database::open()` BEFORE
-/// any media worker threads start. Removes unreferenced SHA-256 cached files under
-/// `media/originals/` and `media/previews/`.
+fn collectable_media_name(name: &str, live_hashes: &HashSet<String>) -> bool {
+    let temp = name
+        .strip_prefix('.')
+        .and_then(|n| n.strip_suffix(".tmp"))
+        .is_some_and(|id| {
+            uuid::Uuid::parse_str(id).is_ok_and(|u| {
+                u.get_version_num() == 4
+                    && u.get_variant() == uuid::Variant::RFC4122
+                    && u.to_string() == id
+            })
+        });
+    let orphan = name.rsplit_once('.').is_some_and(|(stem, ext)| {
+        matches!(ext, "jpg" | "png") && is_valid_sha256_hex(stem) && !live_hashes.contains(stem)
+    });
+    temp || orphan
+}
+
+/// Called under the exclusive startup lock, before any media workers start.
+/// Darwin pins both directories, including while enumerating and unlinking.
+#[cfg(target_os = "macos")]
 pub fn gc_unreferenced_media_files(media_root: &Path, live_hashes: &HashSet<String>) -> usize {
-    let mut removed = 0usize;
-    for dir_name in ["originals", "previews"] {
-        let dir_path = media_root.join(dir_name);
-        let Ok(entries) = fs::read_dir(&dir_path) else {
+    gc_pinned_directories(media_root, live_hashes, || {})
+}
+
+#[cfg(target_os = "macos")]
+fn gc_pinned_directories(
+    media_root: &Path,
+    live_hashes: &HashSet<String>,
+    after_open: impl Fn(),
+) -> usize {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    const FLAGS: libc::c_int =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    struct Stream(*mut libc::DIR);
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: fdopendir transferred ownership of the open directory to us.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let Ok(path) = CString::new(media_root.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    // SAFETY: path lives through open. Successful descriptors have one owner.
+    let fd = unsafe { libc::open(path.as_ptr(), FLAGS) };
+    if fd < 0 {
+        return 0;
+    }
+    // SAFETY: fd is newly returned by open and valid.
+    let root = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut removed = 0;
+    for child in [c"originals", c"previews"] {
+        // SAFETY: the root descriptor is held throughout the loop. Child names
+        // are single components. Neither open follows a symlink.
+        let fd = unsafe { libc::openat(root.as_raw_fd(), child.as_ptr(), FLAGS) };
+        if fd < 0 {
+            continue;
+        }
+        // SAFETY: fd is a fresh directory descriptor. On error we still own it.
+        let stream = unsafe { libc::fdopendir(fd) };
+        if stream.is_null() {
+            unsafe {
+                libc::close(fd);
+            }
+            continue;
+        }
+        let stream = Stream(stream);
+        // SAFETY: the stream owns this descriptor until closedir.
+        let fd = unsafe { libc::dirfd(stream.0) };
+        if fd < 0 {
+            continue;
+        }
+        after_open();
+        loop {
+            // SAFETY: the stream is live and exclusive. The entry and its name
+            // are used only until the next readdir or closedir on this stream.
+            let entry = unsafe { libc::readdir(stream.0) };
+            if entry.is_null() {
+                break;
+            }
+            let offset = std::mem::offset_of!(libc::dirent, d_name);
+            // SAFETY: Darwin returns a variable-length record with a fixed header.
+            // addr_of! avoids borrowing a full dirent or its declared 1024-byte array.
+            // Bound d_namlen plus the terminator by d_reclen before slicing.
+            let bytes = unsafe {
+                let record_len = std::ptr::addr_of!((*entry).d_reclen).read_unaligned() as usize;
+                let name_len = std::ptr::addr_of!((*entry).d_namlen).read_unaligned() as usize;
+                let Some(name_end) = offset.checked_add(name_len).and_then(|n| n.checked_add(1))
+                else {
+                    continue;
+                };
+                if name_len >= 1024 || name_end > record_len {
+                    continue;
+                }
+                let ptr = std::ptr::addr_of!((*entry).d_name).cast::<u8>();
+                std::slice::from_raw_parts(ptr, name_len + 1)
+            };
+            // Require exactly one NUL, at the end of the bounded name.
+            let Ok(name) = CStr::from_bytes_with_nul(bytes) else {
+                continue;
+            };
+            if !name
+                .to_str()
+                .is_ok_and(|s| collectable_media_name(s, live_hashes))
+            {
+                continue;
+            }
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: use the same still-open directory for inspection and removal.
+            // unlinkat does not follow the final component even if replaced.
+            unsafe {
+                if libc::fstatat(
+                    fd,
+                    name.as_ptr(),
+                    stat.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ) == 0
+                    && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFREG
+                    && libc::unlinkat(fd, name.as_ptr(), 0) == 0
+                {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
+// Portable fallback rejects static symlinks. These path-based checks cannot
+// pin a directory against concurrent replacement as Darwin's openat does.
+#[cfg(not(target_os = "macos"))]
+pub fn gc_unreferenced_media_files(media_root: &Path, live_hashes: &HashSet<String>) -> usize {
+    if !fs::symlink_metadata(media_root).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
+    let mut removed = 0;
+    for name in ["originals", "previews"] {
+        let dir = media_root.join(name);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_file() {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !is_valid_sha256_hex(stem) {
-                continue;
-            }
-            if !live_hashes.contains(stem) && fs::remove_file(&path).is_ok() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|s| collectable_media_name(s, live_hashes))
+                && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_file())
+                && fs::remove_file(entry.path()).is_ok()
+            {
                 removed += 1;
             }
         }
@@ -1348,6 +2092,695 @@ mod tests {
     use axum::Router;
     use std::net::Ipv6Addr;
     use tokio::net::TcpListener;
+
+    const FAKE: &str = "198.18.3.165";
+    const OTHER: &str = "198.19.4.50";
+    const LOCAL: &str = "198.18.0.2";
+
+    fn row(name: &str, addr: &str) -> InterfaceRow {
+        InterfaceRow {
+            name: name.into(),
+            up: true,
+            running: true,
+            point_to_point: true,
+            addr: Some(addr.parse().unwrap()),
+            dst: None,
+        }
+    }
+
+    fn fixture() -> InterfaceSnapshot {
+        classify_interfaces([row("utun42", LOCAL)])
+    }
+
+    fn records(ips: &[&str]) -> Vec<SocketAddr> {
+        ips.iter()
+            .map(|ip| SocketAddr::new(ip.parse().unwrap(), 443))
+            .collect()
+    }
+
+    #[test]
+    fn fake_ip_literals_and_ipv6_embeddings_stay_blocked() {
+        for literal in [FAKE, OTHER] {
+            assert!(validate_public_http_url(&format!("https://{literal}/"))
+                .unwrap_err()
+                .starts_with("Blocked "));
+        }
+        for ip in [
+            FAKE,
+            OTHER,
+            "::ffff:198.18.3.165",
+            "::198.19.4.50",
+            "64:ff9b::198.18.3.165",
+            "64:ff9b:1::",
+            "64:ff9b:1::198.18.3.165",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
+            "2002:c612:3a5::1",
+        ] {
+            let host = if ip.contains(':') {
+                format!("[{ip}]")
+            } else {
+                format!("{ip}.")
+            };
+            for target in [host, records(&[ip])[0].to_string()] {
+                assert!(
+                    validate_public_http_url(&format!("https://{target}"))
+                        .unwrap_err()
+                        .starts_with("Blocked "),
+                    "{ip}"
+                );
+            }
+            if ip.contains(':') {
+                assert!(validate_resolution(
+                    &Url::parse("https://news.site/").unwrap(),
+                    records(&[ip]),
+                    false,
+                    true,
+                    || panic!(),
+                    |_, _| panic!()
+                )
+                .unwrap_err()
+                .starts_with("Blocked "));
+            }
+        }
+    }
+
+    #[test]
+    fn fake_ip_requires_public_fqdn_and_macos() {
+        for suffix in [
+            "localhost",
+            "local",
+            "invalid",
+            "internal",
+            "arpa",
+            "lan",
+            "localdomain",
+            "corp",
+            "home",
+            "intranet",
+            "private",
+            "test",
+            "example",
+        ] {
+            assert!(!is_eligible_fake_ip_domain(&format!("a.b.{suffix}")));
+        }
+        for host in [
+            "host",
+            "a..com",
+            "a_.com",
+            "a.x",
+            "a.12",
+            "-a.com",
+            "a-.com",
+            "A.com",
+            ".com",
+            &format!("{}.com", "x".repeat(64)),
+            &vec!["a".repeat(63); 4].join("."),
+        ] {
+            assert!(!is_eligible_fake_ip_domain(host));
+        }
+        for (host, mac) in [
+            ("localhost", true),
+            ("home.arpa", true),
+            ("a.lan", true),
+            (FAKE, true),
+            ("site.com", false),
+        ] {
+            let url = Url::parse(&format!("https://{host}")).unwrap();
+            assert!(validate_resolution(
+                &url,
+                records(&[FAKE]),
+                false,
+                mac,
+                || panic!(),
+                |_, _| panic!()
+            )
+            .unwrap_err()
+            .starts_with("Blocked "));
+        }
+        let url = validate_public_http_url("https://新闻.COM./").unwrap();
+        let result = validate_resolution(
+            &url,
+            records(&[FAKE, OTHER]),
+            false,
+            true,
+            || Ok(fixture()),
+            |_, p| {
+                assert_eq!(p, 443);
+                Ok(LOCAL.parse().unwrap())
+            },
+        )
+        .unwrap();
+        assert!(result.host.starts_with("xn--"));
+        assert_eq!(result.verified_tun.unwrap().name, "utun42");
+    }
+
+    #[test]
+    fn peer_ips_are_forbidden_but_never_count_as_local_owners() {
+        let peer = |name, addr, dst: &str| InterfaceRow {
+            dst: Some(dst.parse().unwrap()),
+            ..row(name, addr)
+        };
+        let snapshot = classify_interfaces([
+            peer("utun1", LOCAL, OTHER),
+            peer("utun2", "198.18.0.3", OTHER),
+            peer("ppp0", "10.0.0.1", LOCAL),
+        ]);
+        assert_eq!(snapshot.qualified_utuns.len(), 2);
+        for ip in [OTHER, LOCAL, "198.18.0.3", "10.0.0.1"] {
+            assert!(snapshot.forbidden_local_v4.contains(&ip.parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn independent_process_cannot_reuse_uncommitted_sha() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        const ENV: &str = "KUU_TEST_CHILD_PUBLICATION_DIR";
+        let target = |root: &Path| {
+            root.join("originals")
+                .join(format!("{}.png", "a".repeat(64)))
+        };
+        if let Some(path) = std::env::var_os(ENV) {
+            let root = PathBuf::from(path);
+            let mut staged = StagedMedia::new(&root);
+            staged.write_temp(target(&root), b"shared").unwrap();
+            let probe = fs::File::open(root.join(".media-publish.lock")).unwrap();
+            assert!(matches!(
+                probe.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            println!("child saw exclusive publication");
+            std::io::stdout().flush().unwrap();
+            let guard = staged.publish().unwrap();
+            assert_eq!(guard.created, vec![target(&root)]);
+            guard.commit();
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut first = StagedMedia::new(tmp.path());
+        first.write_temp(target(tmp.path()), b"shared").unwrap();
+        let guard = first.publish().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media::tests::independent_process_cannot_reuse_uncommitted_sha",
+                "--nocapture",
+            ])
+            .env(ENV, tmp.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("child saw exclusive publication") {
+            line.clear();
+            assert!(
+                reader.read_line(&mut line).unwrap() > 0,
+                "child failed to observe lock"
+            );
+        }
+        assert!(target(tmp.path()).is_file());
+        drop(guard); // roll back A while B contends for the same SHA
+        assert!(child.wait().unwrap().success());
+        assert_eq!(fs::read(target(tmp.path())).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn unsupported_hardlink_renames_synced_temp_and_preserves_complete_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("originals/test.png");
+        let stage = || {
+            let mut staged = StagedMedia::new(tmp.path());
+            staged.write_temp(target.clone(), b"new").unwrap();
+            staged
+        };
+        let unsupported = |_: &Path, _: &Path| Err(std::io::ErrorKind::Unsupported.into());
+        let staged = stage();
+        let guard = staged.publish_with(unsupported).unwrap();
+        assert!(!staged.files[0].temp.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        drop(guard);
+        assert!(!target.exists());
+        stage().publish_with(unsupported).unwrap().commit();
+        let reuse = stage();
+        drop(reuse.publish_with(unsupported).unwrap());
+        assert!(reuse.files[0].temp.is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    #[test]
+    fn damaged_sha_and_preview_are_atomically_repaired_even_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        for fallback in [false, true] {
+            for bytes in [b"complete original".as_slice(), b"finished preview"] {
+                let folder = if bytes.starts_with(b"complete") {
+                    "originals"
+                } else {
+                    "previews"
+                };
+                let sha = hex::encode(Sha256::digest(bytes));
+                let target = tmp.path().join(folder).join(format!("{sha}.png"));
+                for corrupt in [
+                    vec![],
+                    bytes[..bytes.len() / 2].to_vec(),
+                    vec![0; bytes.len()],
+                ] {
+                    let mut staged = StagedMedia::new(tmp.path());
+                    staged.write_temp(target.clone(), bytes).unwrap();
+                    fs::write(&target, &corrupt).unwrap();
+                    let mut old = fs::File::open(&target).unwrap();
+                    let guard = if fallback {
+                        staged.publish_with(|_, _| Err(std::io::ErrorKind::Unsupported.into()))
+                    } else {
+                        staged.publish()
+                    }
+                    .unwrap();
+                    assert!(guard.created.is_empty());
+                    drop(guard);
+                    let mut still_old = Vec::new();
+                    std::io::Read::read_to_end(&mut old, &mut still_old).unwrap();
+                    assert_eq!(still_old, corrupt);
+                    assert_eq!(hex::encode(Sha256::digest(fs::read(&target).unwrap())), sha);
+                    let mut reuse = StagedMedia::new(tmp.path());
+                    reuse.write_temp(target.clone(), bytes).unwrap();
+                    reuse.publish().unwrap().commit();
+                    assert!(reuse.files[0].temp.is_file());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exclusive_startup_gc_only_removes_canonical_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("media/originals");
+        fs::create_dir_all(&dir).unwrap();
+        let known = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let unknown = dir.join(".not-ours.tmp");
+        let unknown_ext = dir.join(format!("{}.bak", "a".repeat(64)));
+        for file in [&known, &unknown, &unknown_ext] {
+            fs::write(file, b"keep").unwrap();
+        }
+        let db = Database::open(tmp.path()).unwrap();
+        assert!(!known.exists() && unknown.exists() && unknown_ext.exists());
+        fs::write(&known, b"in flight").unwrap();
+        let _second = Database::open(tmp.path()).unwrap();
+        assert!(known.exists());
+        drop(db);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_gc_stays_on_pinned_directory_after_symlink_swap() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("media");
+        let dir = root.join("originals");
+        let moved = root.join("moved");
+        let external = tmp.path().join("external");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&external).unwrap();
+        let name = format!(".{}.tmp", uuid::Uuid::new_v4());
+        fs::write(dir.join(&name), b"remove").unwrap();
+        fs::write(external.join(&name), b"keep").unwrap();
+        let removed = gc_pinned_directories(&root, &HashSet::new(), || {
+            fs::rename(&dir, &moved).unwrap();
+            symlink(&external, &dir).unwrap();
+        });
+        assert_eq!(removed, 1);
+        assert!(!moved.join(&name).exists());
+        assert_eq!(fs::read(external.join(&name)).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_gc_does_not_follow_temp_or_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("media");
+        fs::create_dir_all(root.join("originals")).unwrap();
+        let outside = tmp.path().join("external");
+        fs::create_dir(&outside).unwrap();
+        let file = outside.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&file, b"keep").unwrap();
+        let link = root
+            .join("originals")
+            .join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        symlink(&file, &link).unwrap();
+        symlink(&outside, root.join("previews")).unwrap();
+        let alias = tmp.path().join("alias");
+        symlink(&root, &alias).unwrap();
+        let live = root
+            .join("originals")
+            .join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        fs::write(&live, b"keep").unwrap();
+        assert_eq!(gc_unreferenced_media_files(&alias, &HashSet::new()), 0);
+        assert!(live.is_file());
+        let _db = Database::open(tmp.path()).unwrap();
+        assert!(!live.exists());
+        assert!(link.is_symlink() && root.join("previews").is_symlink());
+        assert_eq!(fs::read(file).unwrap(), b"keep");
+    }
+
+    #[tokio::test]
+    async fn family_fallback_excludes_builder_status_redirect_and_decode_errors() {
+        let bad = reqwest::Client::new().get("http://[").build().unwrap_err();
+        assert!(bad.is_builder() && !retryable_transport_error(&bad));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route(
+                        "/loop",
+                        get(|| async { axum::response::Redirect::temporary("/loop") }),
+                    )
+                    .route("/bad", get(|| async { (StatusCode::BAD_REQUEST, "bad") })),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::limited(1))
+            .build()
+            .unwrap();
+        let error = client.get(format!("{base}/loop")).send().await.unwrap_err();
+        assert!(error.is_redirect() && !retryable_transport_error(&error));
+        let resp = client.get(format!("{base}/bad")).send().await.unwrap();
+        let status = resp.error_for_status_ref().unwrap_err();
+        assert!(!retryable_transport_error(&status));
+        let err = resp.json::<serde_json::Value>().await.unwrap_err();
+        assert!(err.is_decode() && !retryable_transport_error(&err));
+    }
+
+    #[test]
+    fn interface_qualification_needs_all_flags_and_unique_owner_in_any_order() {
+        for name in ["en0", "utun", "utun０", "utun1a", "utun-1", "xutun42"] {
+            assert!(classify_interfaces([row(name, LOCAL)])
+                .qualified_utuns
+                .is_empty());
+        }
+        for mask in 0..7 {
+            let mut r = row("utun1", LOCAL);
+            r.up = mask & 1 != 0;
+            r.running = mask & 2 != 0;
+            r.point_to_point = mask & 4 != 0;
+            assert!(classify_interfaces([r]).qualified_utuns.is_empty());
+        }
+        for reverse in [true, false] {
+            let mut rows = [
+                row("utun1", LOCAL),
+                InterfaceRow {
+                    point_to_point: false,
+                    ..row("en0", LOCAL)
+                },
+            ];
+            if reverse {
+                rows.reverse();
+            }
+            let snapshot = classify_interfaces(rows);
+            assert!(snapshot.qualified_utuns.is_empty());
+            assert!(snapshot
+                .forbidden_local_v4
+                .contains(&LOCAL.parse().unwrap()));
+        }
+        assert_eq!(
+            classify_interfaces([row("utun1", LOCAL), row("utun1", LOCAL)])
+                .qualified_utuns
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn batch_static_blocks_precede_probes_and_public_skips_both() {
+        let url = Url::parse("https://news.site/").unwrap();
+        let v6 = "2606:4700:4700::1111";
+        let check = |ips: &[&str]| {
+            validate_resolution(
+                &url,
+                records(ips),
+                false,
+                true,
+                || panic!(),
+                |_, _| panic!(),
+            )
+        };
+        for ip in [
+            "198.18.0.0",
+            "198.18.0.1",
+            "198.19.255.255",
+            "8.8.8.8",
+            v6,
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.1.2",
+            "169.254.1.2",
+            "fc00::1",
+            "::ffff:198.18.3.165",
+        ] {
+            let err = check(&[FAKE, ip]).unwrap_err();
+            assert!(is_permanent_media_error(&err));
+            if ip == "127.0.0.1" {
+                assert!(err.starts_with("Blocked non-public IP"));
+            }
+        }
+        assert!(check(&["8.8.8.8", v6]).unwrap().verified_tun.is_none());
+        for ip in [LOCAL, OTHER] {
+            let snapshot = classify_interfaces([
+                InterfaceRow {
+                    point_to_point: false,
+                    ..row("en0", LOCAL)
+                },
+                InterfaceRow {
+                    dst: Some(OTHER.parse().unwrap()),
+                    addr: None,
+                    ..row("ppp0", "10.0.0.2")
+                },
+            ]);
+            assert!(validate_resolution(
+                &url,
+                records(&[FAKE, ip]),
+                false,
+                true,
+                || Ok(snapshot),
+                |_, _| panic!()
+            )
+            .unwrap_err()
+            .starts_with("Blocked "));
+        }
+    }
+
+    #[test]
+    fn unavailable_tun_and_split_sources_are_retryable() {
+        let url = Url::parse("https://news.site/").unwrap();
+        let addrs = records(&[FAKE, OTHER]);
+        let second = "198.19.0.5";
+        for case in 0..5 {
+            let result = validate_resolution(
+                &url,
+                addrs.clone(),
+                false,
+                true,
+                || match case {
+                    0 => Err("getifaddrs".into()),
+                    1 => Ok(InterfaceSnapshot::default()),
+                    _ => Ok(classify_interfaces([
+                        row("utun1", LOCAL),
+                        row("utun2", second),
+                    ])),
+                },
+                |ip, _| match case {
+                    2 => Err("no route".into()),
+                    3 => Ok(Ipv4Addr::LOCALHOST),
+                    4 => Ok(if ip == FAKE.parse::<Ipv4Addr>().unwrap() {
+                        LOCAL
+                    } else {
+                        second
+                    }
+                    .parse()
+                    .unwrap()),
+                    _ => panic!(),
+                },
+            );
+            assert!(!is_permanent_media_error(&result.unwrap_err()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn getifaddrs_smoke() {
+        let snapshot = interface_snapshot().expect("Darwin getifaddrs snapshot");
+        assert!(snapshot.forbidden_local_v4.contains(&Ipv4Addr::LOCALHOST));
+    }
+
+    #[tokio::test]
+    async fn dns_override_miss_never_resolves_localhost() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(RejectFallbackDnsResolver))
+            .resolve("other.site", listener.local_addr().unwrap())
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!(
+                "http://localhost:{}/",
+                listener.local_addr().unwrap().port()
+            ))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("DNS override miss"), "{err:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn binding_failures_never_retry_unbound() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://news.site:{}/", addr.port())).unwrap();
+        for (name, ip) in [("utun99999999999", "127.0.0.1"), ("lo0", "192.0.2.77")] {
+            let res = ValidatedResolution {
+                host: "news.site".into(),
+                addrs: vec![addr],
+                verified_tun: Some(QualifiedUtun {
+                    name: name.into(),
+                    local_ip: ip.parse().unwrap(),
+                }),
+            };
+            assert!(send_validated(
+                &url,
+                HeaderMap::new(),
+                res,
+                tokio::time::Instant::now() + Duration::from_secs(1)
+            )
+            .await
+            .is_err());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dual_stack_fallback_only_on_transport_or_header_timeout() {
+        for status in [None, Some(0), Some(404), Some(503)] {
+            let v4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = v4.local_addr().unwrap();
+            let v6 = TcpListener::bind(("::1", addr.port())).await.unwrap();
+            let url = Url::parse(&format!("http://news.site:{}/", addr.port())).unwrap();
+            let resolution = ValidatedResolution {
+                host: "news.site".into(),
+                addrs: vec![addr, v6.local_addr().unwrap()],
+                verified_tun: None,
+            };
+            let received_v4 = Arc::new(AtomicUsize::new(0));
+            if let Some(code) = status {
+                let received = received_v4.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let (mut socket, _) = v4.accept().await.unwrap();
+                    let bytes = socket.read(&mut [0; 1024]).await.unwrap();
+                    received.store(bytes, Ordering::SeqCst);
+                    if code == 0 {
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                    } else {
+                        socket
+                            .write_all(
+                                format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\n\r\n")
+                                    .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                });
+            } else {
+                drop(v4);
+            }
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = hits.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(
+                    v6,
+                    Router::new().route(
+                        "/",
+                        get(move || async move {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            "ok"
+                        }),
+                    ),
+                )
+                .await;
+            });
+            let response = send_validated(
+                &url,
+                HeaderMap::new(),
+                resolution,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(received_v4.load(Ordering::SeqCst) > 0, status.is_some());
+            let fallback = status.unwrap_or(0) == 0;
+            assert_eq!(
+                response.status().as_u16(),
+                if fallback { 200 } else { status.unwrap() }
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), usize::from(fallback));
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_revalidate_tun_public_and_forbidden_hops() {
+        for (from, to) in [(FAKE, "8.8.8.8"), ("8.8.8.8", FAKE), (FAKE, "127.0.0.1")] {
+            let mut hops = 0;
+            let result = fetch_with_hops(
+                "https://first.site/",
+                SafeHttpOptions::default(),
+                false,
+                |url, _, _| {
+                    hops += 1;
+                    let first = hops == 1;
+                    async move {
+                        let ip = if first { from } else { to };
+                        assert_eq!(
+                            url.host_str(),
+                            Some(if first { "first.site" } else { "second.site" })
+                        );
+                        let res = validate_resolution(
+                            &url,
+                            records(&[ip]),
+                            false,
+                            true,
+                            || Ok(fixture()),
+                            |_, _| Ok(LOCAL.parse().unwrap()),
+                        )?;
+                        assert_eq!(res.verified_tun.is_some(), ip == FAKE);
+                        let mut response = axum::http::Response::builder();
+                        if first {
+                            response = response
+                                .status(302)
+                                .header("location", "https://second.site/");
+                        }
+                        Ok(response.body("hello").unwrap().into())
+                    }
+                },
+            )
+            .await;
+            assert_eq!(hops, 2);
+            if to == "127.0.0.1" {
+                assert!(result.unwrap_err().starts_with("Blocked "));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
 
     #[test]
     fn blocks_ssrf_private_and_loopback_ips() {
@@ -1707,5 +3140,60 @@ mod tests {
             !prev_disk.windows(4).any(|w| w == b"Exif"),
             "Preview cached JPEG must NOT contain Exif APP1 header"
         );
+    }
+
+    #[test]
+    fn address_family_attempts_prefer_ipv4_then_fallback_to_ipv6() {
+        let v6_a: SocketAddr = "[2606:4700:3030::6815:1001]:443".parse().unwrap();
+        let v6_b: SocketAddr = "[2606:4700:3030::6815:2001]:443".parse().unwrap();
+        let v4_a: SocketAddr = "104.21.32.1:443".parse().unwrap();
+        let v4_b: SocketAddr = "104.21.16.1:443".parse().unwrap();
+
+        // macOS lookup_host often returns IPv6 ahead of IPv4; dual-stack must try IPv4 first then IPv6.
+        let dual = build_address_family_attempts(&[v6_a, v6_b, v4_a, v4_b]);
+        assert_eq!(dual.len(), 2);
+        assert_eq!(dual[0], vec![v4_a, v4_b]);
+        assert_eq!(dual[1], vec![v6_a, v6_b]);
+
+        // IPv4-only -> single group
+        let only_v4 = build_address_family_attempts(&[v4_a]);
+        assert_eq!(only_v4, vec![vec![v4_a]]);
+
+        // IPv6-only -> single group
+        let only_v6 = build_address_family_attempts(&[v6_a]);
+        assert_eq!(only_v6, vec![vec![v6_a]]);
+    }
+
+    #[test]
+    fn rejects_invalid_tld_and_stores_content_addressed_inline_image() {
+        assert!(validate_public_http_url("https://kuu-inline.invalid/sha256/abc").is_err());
+        assert!(validate_public_http_url("https://invalid/test").is_err());
+        assert!(is_kuu_inline_url("https://kuu-inline.invalid/sha256/abc"));
+        assert!(!is_kuu_inline_url("https://example.com/a.png"));
+
+        let filtered = sanitize_image_candidate_urls(
+            &[
+                "https://kuu-inline.invalid/sha256/abc".to_string(),
+                "https://example.com/ok.png".to_string(),
+            ],
+            10,
+        );
+        assert_eq!(filtered, vec!["https://example.com/ok.png".to_string()]);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let img = DynamicImage::ImageRgb8(image::RgbImage::new(32, 24));
+        let mut png_buf = Cursor::new(Vec::new());
+        img.write_to(&mut png_buf, ImageFormat::Png).unwrap();
+        let stored = sanitize_and_store_inline_image(tmp.path(), &png_buf.into_inner()).unwrap();
+        assert_eq!(
+            stored.original_url,
+            format!("https://{KUU_INLINE_MEDIA_HOST}/sha256/{}", stored.sha256)
+        );
+        assert!(tmp.path().join(&stored.original_rel_path).exists());
+
+        // SVG payloads must be strictly rejected by raster magic-byte check
+        let svg_err =
+            sanitize_and_store_inline_image(tmp.path(), b"<svg><script>alert(1)</script></svg>");
+        assert!(svg_err.is_err());
     }
 }

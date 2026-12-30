@@ -273,6 +273,7 @@ export function parseSrcsetCandidates(
  */
 export function pickBestSrcsetCandidate(srcset: string, baseUrl?: string): string | null {
   const parsedCandidates = parseSrcsetCandidates(srcset);
+  let inline: string | null = null;
   const widthEntries: Array<{ w: number; url: string }> = [];
   const densityEntries: Array<{ d: number; url: string }> = [];
 
@@ -281,6 +282,10 @@ export function pickBestSrcsetCandidate(srcset: string, baseUrl?: string): strin
     if (!desc) continue;
     const resolved = resolveSafeHttpUrl(item.url, baseUrl);
     if (!resolved) continue;
+    if (resolved.startsWith("https://kuu-inline.invalid/")) {
+      inline ??= resolved;
+      continue;
+    }
     if (desc.kind === "width") {
       widthEntries.push({ w: desc.value, url: resolved });
     } else {
@@ -308,7 +313,7 @@ export function pickBestSrcsetCandidate(srcset: string, baseUrl?: string): strin
     return densityEntries[0].url;
   }
 
-  return null;
+  return inline;
 }
 
 /**
@@ -360,8 +365,14 @@ function isUnsupportedDesktopImageUrl(url: string): boolean {
 export function extractBestImageUrl(img: Element, baseUrl?: string): string | null {
   if (isTrackingPixelElement(img)) return null;
 
+  // A preprocessed data URI is a last resort, including within srcset.
+  let inline: string | null = null;
   const acceptUrl = (candidate: string | null): string | null => {
     if (!candidate) return null;
+    if (candidate.startsWith("https://kuu-inline.invalid/")) {
+      inline ??= candidate;
+      return null;
+    }
     if (isTrackingPixelUrl(candidate)) return null;
     return candidate;
   };
@@ -405,10 +416,11 @@ export function extractBestImageUrl(img: Element, baseUrl?: string): string | nu
   // 4. Fallback to regular src
   const rawSrc = img.getAttribute("src");
   if (rawSrc && !isPlaceholderSrc(rawSrc)) {
-    return acceptUrl(resolveSafeHttpUrl(rawSrc, baseUrl));
+    const resolved = acceptUrl(resolveSafeHttpUrl(rawSrc, baseUrl));
+    if (resolved) return resolved;
   }
 
-  return null;
+  return inline;
 }
 
 export function sanitizeMarkdownAlt(alt: string | null | undefined): string {
@@ -418,6 +430,7 @@ export function sanitizeMarkdownAlt(alt: string | null | undefined): string {
     .replace(/\s+/g, " ")
     .trim()
     .replace(/\\/g, "\\\\")
+    .replace(/`/g, "\\`")
     .replace(/\[/g, "\\[")
     .replace(/\]/g, "\\]");
 }

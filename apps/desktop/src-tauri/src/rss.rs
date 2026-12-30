@@ -1,9 +1,11 @@
 use crate::db::{Database, FeedRecord, NewFeedRecord, RssIngestArticle, RssUpsertOutcome};
 use crate::defuddle::{ExtractPriority, FullTextBackend};
 use crate::media::{
-    fetch_http_bytes_ssrf_safe, validate_public_http_url, EnqueueResult, ImageJob,
-    MediaCacheQueue, MediaJobKind, SafeHttpOptions, SafeHttpResponse, MAX_HTTP_BODY_BYTES,
-    MAX_URL_BYTES,
+    fetch_http_bytes_ssrf_safe, is_kuu_inline_url, is_remote_image_candidate, prepare_inline_image,
+    run_media_cpu, sanitize_image_candidate_urls, validate_public_http_url, EnqueueResult,
+    FullTextMedia, ImageJob, InlineBudget, MediaCacheQueue, MediaJobKind, SafeHttpOptions,
+    SafeHttpResponse, KUU_INLINE_MEDIA_HOST, MAX_FULLTEXT_RAW_HTML_BYTES, MAX_HTTP_BODY_BYTES,
+    MAX_IMAGE_BYTES, MAX_URL_BYTES,
 };
 pub use crate::media::MAX_IMAGES_PER_ARTICLE;
 use crate::models::{
@@ -17,6 +19,7 @@ use ego_tree::NodeRef;
 use encoding_rs::Encoding;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
+use rand::RngCore;
 use scraper::{ElementRef, Html, Node, Selector};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,7 +41,11 @@ pub const MAX_TOTAL_FEED_MARKDOWN_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_OPML_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_OPML_FEEDS: usize = 500;
 pub const MAX_RSS_ENTRY_HTML_BYTES: usize = 512 * 1024;
-pub const MAX_FULLTEXT_HTML_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_FULLTEXT_HTML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INLINE_DATA_IMAGES: usize = 64;
+// Leave room for rejected/duplicate inline images before the final 30-slot budget.
+pub(crate) const MAX_EXTRACTED_IMAGES: usize = MAX_INLINE_DATA_IMAGES + MAX_IMAGES_PER_ARTICLE;
+const MAX_TOTAL_INLINE_DECODED_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_DOM_DEPTH: usize = 64;
 pub const MAX_DOM_NODES: usize = 25_000;
 pub const MAX_MARKDOWN_BYTES: usize = 2 * 1024 * 1024;
@@ -111,6 +118,69 @@ pub struct XmlScanStats {
 pub struct ConvertedMarkdown {
     pub markdown: String,
     pub image_urls: Vec<String>,
+    pub(crate) slots: ImageSlots,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImageSlot {
+    pub slot_id: usize,
+    pub alt: String,
+    pub url: String,
+    pub inline: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ImageSlots {
+    pub prefix: String,
+    pub entries: Vec<ImageSlot>,
+}
+
+impl ImageSlots {
+    pub(crate) fn fresh() -> Self {
+        Self {
+            prefix: format!("KUU{}X", Uuid::new_v4().simple()),
+            entries: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, alt: &str, url: String) -> String {
+        let slot_id = self.entries.len();
+        self.entries.push(ImageSlot {
+            slot_id,
+            alt: alt.to_owned(),
+            inline: is_kuu_inline_url(&url),
+            url,
+        });
+        format!("{}{slot_id}Z", self.prefix)
+    }
+
+    // Wrappers and cells can consume the last few bytes of their child
+    // budget. A marker is prefix + at most five decimal digits + Z.
+    fn bounded<'a>(&self, text: &'a str, cap: usize) -> &'a str {
+        if self.prefix.is_empty() {
+            return slice_markdown_prefix(text, cap);
+        }
+        let cut = slice_utf8_prefix(text, cap);
+        if text.len() == cut.len() {
+            return cut;
+        }
+        let start = cut.len().saturating_sub(self.prefix.len() + 6);
+        for (i, _) in text.as_bytes()[start..cut.len()]
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'K')
+        {
+            let i = start + i;
+            if let Some(rest) = text[i..].strip_prefix(&self.prefix) {
+                let digits = rest.bytes().take(5).take_while(u8::is_ascii_digit).count();
+                if i + self.prefix.len() + digits + 1 > cut.len() {
+                    return &text[..i];
+                }
+            }
+        }
+        cut
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -344,8 +414,7 @@ impl RssService {
     }
 
     /// Backfills due, uncached RSS images strictly from persisted `article_pending_media` rows
-    /// (populated by HTML/RSS parsing — never by scanning Markdown text, so fenced/inline code
-    /// examples cannot trigger downloads).
+    /// produced at ingestion. Never reinterpret stored or user-edited Markdown on backfill.
     pub async fn backfill_pending_rss_media(
         &self,
         feed_id: Option<String>,
@@ -568,7 +637,7 @@ impl RssService {
                 let candidates = self
                     .run_cpu_bounded(move || {
                         let html_utf8 =
-                            decode_html_bytes_to_utf8(&bytes, ct_for_disc.as_deref())?;
+                            decode_html_bytes(&bytes, ct_for_disc.as_deref(), MAX_HTTP_BODY_BYTES)?;
                         discover_feed_links_from_html(&html_utf8, &base_for_disc)
                     })
                     .await?;
@@ -1163,7 +1232,7 @@ impl RssService {
                             .await
                         {
                             Ok(Some((upgraded_rev, upgraded_imgs))) => {
-                                // `upgrade_article_full_text_auto_with_media` already cleared rev-1
+                                // `upgrade_full_text_with_candidates` already cleared rev-1
                                 // and persisted rev-2 pending rows (`next_retry_at = 0`) atomically.
                                 (upgraded_rev, upgraded_imgs)
                             }
@@ -1635,7 +1704,7 @@ impl RssService {
                 &meta.original_url,
                 SafeHttpOptions {
                     accept: Some(HTML_ACCEPT_HEADER),
-                    max_bytes: MAX_HTTP_BODY_BYTES,
+                    max_bytes: MAX_FULLTEXT_RAW_HTML_BYTES,
                     ..Default::default()
                 },
             )
@@ -1653,17 +1722,30 @@ impl RssService {
         };
 
         let final_url_for_ref = final_url.clone();
-        // Stage 1: Decode HTML charset under bounded `parse_sem`, then release permit BEFORE worker I/O.
-        let html_utf8 = self
-            .run_cpu_bounded(move || decode_html_bytes_to_utf8(&bytes, content_type.as_deref()))
+        // Stage 1: Decode HTML charset + extract/strip inline `data:` URIs under bounded `parse_sem`,
+        // then release permit BEFORE worker I/O.
+        let preprocessed = self
+            .run_cpu_bounded(move || {
+                let decoded = decode_html_bytes(
+                    &bytes,
+                    content_type.as_deref(),
+                    MAX_FULLTEXT_RAW_HTML_BYTES,
+                )?;
+                preprocess_fulltext_html_inline_data_uris(&decoded)
+            })
             .await
             .map_err(AutoFullTextError::Fallbackable)?;
 
+        let html_for_extract = preprocessed.html;
         // Stage 2: Extract via Defuddle worker (outside `parse_sem`) with automatic Rust fallback.
         let converted = match &self.fulltext_backend {
             FullTextBackend::DefuddleWithFallback(worker) => {
                 match worker
-                    .extract(html_utf8.clone(), final_url.clone(), ExtractPriority::Auto)
+                    .extract(
+                        html_for_extract.clone(),
+                        final_url.clone(),
+                        ExtractPriority::Auto,
+                    )
                     .await
                 {
                     Ok(res) => res,
@@ -1700,7 +1782,7 @@ impl RssService {
                         }
                         let url_for_rust = final_url.clone();
                         self.run_cpu_bounded(move || {
-                            extract_main_html_and_convert(&html_utf8, &url_for_rust)
+                            extract_main_html_and_convert(&html_for_extract, &url_for_rust)
                         })
                         .await
                         .map_err(AutoFullTextError::Fallbackable)?
@@ -1710,32 +1792,61 @@ impl RssService {
             FullTextBackend::RustOnly => {
                 let url_for_rust = final_url.clone();
                 self.run_cpu_bounded(move || {
-                    extract_main_html_and_convert(&html_utf8, &url_for_rust)
+                    extract_main_html_and_convert(&html_for_extract, &url_for_rust)
                 })
                 .await
                 .map_err(AutoFullTextError::Fallbackable)?
             }
         };
 
-        let urls: Vec<String> = converted
-            .image_urls
-            .into_iter()
-            .take(MAX_IMAGES_PER_ARTICLE)
-            .collect();
+        // Check eligibility before spending the separate image CPU budget.
+        if !preprocessed.inline_payloads.is_empty() {
+            if !self
+                .db
+                .check_feed_auto_fulltext_eligible(feed_id.clone(), article_id.clone())
+                .await
+                .map_err(AutoFullTextError::Database)?
+            {
+                return Ok(None);
+            }
+            let Some(recheck_meta) = self
+                .db
+                .get_article_for_full_text_check(article_id.clone())
+                .await
+                .map_err(AutoFullTextError::Database)?
+            else {
+                return Ok(None);
+            };
+            if recheck_meta.source_type != "rss"
+                || recheck_meta.user_edited
+                || recheck_meta.highlight_count > 0
+                || recheck_meta.content_revision != expected_content_revision
+            {
+                return Ok(None);
+            }
+        }
+        let materialized = finalize_fulltext(
+            converted,
+            preprocessed.inline_prefix,
+            preprocessed.inline_payloads,
+        )
+        .await
+        .map_err(AutoFullTextError::Fallbackable)?;
+        let urls = materialized.candidates.remote_urls.clone();
 
         // Final write transaction atomically re-verifies feed state (exists, enabled=1, fetch_full_text=1, link)
         // AND article invariants (RSS, unedited, no highlights, revision match, visible text richer),
-        // and seeds rev-2 `article_pending_media` rows in the same commit.
+        // attaches pre-cached inline images, and seeds rev-2 `article_pending_media` rows in the same commit.
         let outcome = self
             .db
-            .upgrade_article_full_text_auto_with_media(
-                feed_id,
+            .upgrade_full_text_with_candidates(
+                Some(feed_id),
                 article_id.clone(),
                 expected_content_revision,
-                converted.markdown,
+                materialized.markdown,
                 String::new(),
                 None,
-                urls.clone(),
+                materialized.candidates,
                 Some(final_url_for_ref),
             )
             .await
@@ -1812,7 +1923,7 @@ impl RssService {
                 &meta.original_url,
                 SafeHttpOptions {
                     accept: Some(HTML_ACCEPT_HEADER),
-                    max_bytes: MAX_HTTP_BODY_BYTES,
+                    max_bytes: MAX_FULLTEXT_RAW_HTML_BYTES,
                     ..Default::default()
                 },
             )
@@ -1836,16 +1947,29 @@ impl RssService {
         };
 
         let final_url_for_ref = final_url.clone();
-        // Stage 1: Decode HTML charset under bounded `parse_sem`, then release permit BEFORE worker I/O.
-        let html_utf8 = self
-            .run_cpu_bounded(move || decode_html_bytes_to_utf8(&bytes, content_type.as_deref()))
+        // Stage 1: Decode HTML charset + extract/strip inline `data:` URIs under bounded `parse_sem`,
+        // then release permit BEFORE worker I/O.
+        let preprocessed = self
+            .run_cpu_bounded(move || {
+                let decoded = decode_html_bytes(
+                    &bytes,
+                    content_type.as_deref(),
+                    MAX_FULLTEXT_RAW_HTML_BYTES,
+                )?;
+                preprocess_fulltext_html_inline_data_uris(&decoded)
+            })
             .await?;
 
+        let html_for_extract = preprocessed.html;
         // Stage 2: Extract via high-priority Manual Defuddle worker lane, falling back to Rust on failure.
         let converted = match &self.fulltext_backend {
             FullTextBackend::DefuddleWithFallback(worker) => {
                 match worker
-                    .extract(html_utf8.clone(), final_url.clone(), ExtractPriority::Manual)
+                    .extract(
+                        html_for_extract.clone(),
+                        final_url.clone(),
+                        ExtractPriority::Manual,
+                    )
                     .await
                 {
                     Ok(res) => res,
@@ -1882,7 +2006,7 @@ impl RssService {
                         }
                         let url_for_rust = final_url.clone();
                         self.run_cpu_bounded(move || {
-                            extract_main_html_and_convert(&html_utf8, &url_for_rust)
+                            extract_main_html_and_convert(&html_for_extract, &url_for_rust)
                         })
                         .await?
                     }
@@ -1891,27 +2015,57 @@ impl RssService {
             FullTextBackend::RustOnly => {
                 let url_for_rust = final_url.clone();
                 self.run_cpu_bounded(move || {
-                    extract_main_html_and_convert(&html_utf8, &url_for_rust)
+                    extract_main_html_and_convert(&html_for_extract, &url_for_rust)
                 })
                 .await?
             }
         };
 
-        let urls: Vec<String> = converted
-            .image_urls
-            .into_iter()
-            .take(MAX_IMAGES_PER_ARTICLE)
-            .collect();
+        // Check eligibility before spending the separate image CPU budget.
+        if !preprocessed.inline_payloads.is_empty() {
+            let Some(recheck_meta) = self
+                .db
+                .get_article_for_full_text_check(article_id.clone())
+                .await?
+            else {
+                return Err(format!("Article not found: {article_id}"));
+            };
+            if recheck_meta.source_type != "rss"
+                || recheck_meta.user_edited
+                || recheck_meta.highlight_count > 0
+                || recheck_meta.content_revision != expected_content_revision
+            {
+                let current = self
+                    .db
+                    .get_article(article_id.clone())
+                    .await?
+                    .ok_or_else(|| format!("Article not found: {article_id}"))?;
+                return Ok(FullTextFetchResult {
+                    article: current,
+                    upgraded: false,
+                    reason: Some("文章状态已变更，已取消全文覆盖".to_string()),
+                    media_queued_count: 0,
+                });
+            }
+        }
+        let materialized = finalize_fulltext(
+            converted,
+            preprocessed.inline_prefix,
+            preprocessed.inline_payloads,
+        )
+        .await?;
+        let urls = materialized.candidates.remote_urls.clone();
 
         let outcome = self
             .db
-            .upgrade_article_full_text_with_media(
+            .upgrade_full_text_with_candidates(
+                None,
                 article_id.clone(),
                 expected_content_revision,
-                converted.markdown,
+                materialized.markdown,
                 String::new(),
                 None,
-                urls.clone(),
+                materialized.candidates,
                 Some(final_url_for_ref),
             )
             .await?;
@@ -2060,6 +2214,24 @@ impl RssService {
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
     raw.trim().chars().take(max_chars).collect()
+}
+
+// A table, list or emphasis wrapper can consume space after a child image
+// was rendered. If the parent would split that token, stop before its opener.
+fn slice_markdown_prefix(raw: &str, cap: usize) -> &str {
+    let prefix = slice_utf8_prefix(raw, cap);
+    if prefix.len() == raw.len() {
+        return prefix;
+    }
+    if let Some(start) = prefix.rfind("![") {
+        if !prefix[start..].contains(">)") {
+            return &prefix[..start];
+        }
+    }
+    if prefix.ends_with('!') && raw[prefix.len()..].starts_with('[') {
+        return &prefix[..prefix.len() - 1];
+    }
+    prefix
 }
 
 fn slice_utf8_prefix(raw: &str, max_bytes: usize) -> &str {
@@ -2663,45 +2835,92 @@ fn convert_feed_entry(
         excerpt,
         content_markdown,
         content_html: String::new(),
-        image_urls,
+        image_urls: sanitize_image_candidate_urls(&image_urls, MAX_IMAGES_PER_ARTICLE),
         has_content_body,
     })
 }
 
-/// Detects RSS/Atom feeds that publish only short summaries or title-only stubs (no `<content:encoded>` /
-/// Atom `<content>` body and short median visible text), so newly added feeds without an explicit
-/// `fetch_full_text` override automatically enable full-text fetching.
-fn looks_like_summary_only_feed(entries: &[ParsedEntryItem]) -> bool {
-    if entries.is_empty() {
-        return false;
-    }
-    let no_content_count = entries.iter().filter(|e| !e.has_content_body).count();
-    if no_content_count * 4 < entries.len() * 3 {
-        return false;
-    }
+fn has_summary_prompt(markdown: &str) -> bool {
+    let md = markdown.trim_end().to_ascii_lowercase();
+    // Match prompts as structural units in both languages. A verb phrase
+    // at the end of an ordinary sentence is insufficient.
+    let line = md.lines().next_back().unwrap_or_default().trim();
+    let label = line.rsplit_once("](").and_then(|(before, after)| {
+        if !after.ends_with(')') {
+            return None;
+        }
+        before.rsplit_once('[').map(|(_, label)| label)
+    });
+    let prompt = label
+        .unwrap_or(line)
+        .trim_matches([' ', '*', '_', '→', '»', '›', '!', '.', '。', '！']);
+    [
+        "read more",
+        "continue reading",
+        "read the rest",
+        "阅读更多",
+        "继续阅读",
+        "阅读全文",
+        "查看全文",
+        "查看原文",
+        "阅读原文",
+    ]
+    .iter()
+    .any(|phrase| {
+        prompt.strip_suffix(phrase).is_some_and(|before| {
+            before.is_empty()
+                || before
+                    .trim_end()
+                    .ends_with(['…', '—', '–', '·', '|', '。', '？', '！', '：', '»', '→'])
+                || before.trim_end().ends_with("...")
+        })
+    })
+}
 
-    let mut visible_lens: Vec<usize> = Vec::with_capacity(entries.len());
-    let mut ellipsis_count = 0usize;
+/// Detects RSS/Atom feeds that publish only short summaries, mixed empty/short stubs,
+/// or truncated `<summary>` excerpts, so newly added feeds without an explicit `fetch_full_text`
+/// override automatically enable full-text fetching while leaving genuine full-text / linkblog
+/// feeds untouched.
+fn looks_like_summary_only_feed(entries: &[ParsedEntryItem]) -> bool {
+    let n = entries.len();
+    if n < 2 {
+        return false;
+    }
+    let mut explicit = 0;
+    let mut stubs = 0;
+    let mut linked = 0;
+    let mut bodies = 0;
     for entry in entries {
         let visible = crate::db::strip_markdown_to_visible_text(&entry.content_markdown);
-        let trimmed = visible.trim();
-        visible_lens.push(trimmed.chars().count());
-        let lower = trimmed.to_ascii_lowercase();
-        if trimmed.ends_with("...")
-            || trimmed.ends_with('…')
-            || trimmed.ends_with("[...]")
-            || trimmed.ends_with("[…]")
-            || lower.ends_with("read more")
-            || lower.ends_with("continue reading")
-            || trimmed.ends_with("继续阅读")
-            || trimmed.ends_with("阅读全文")
+        let text = visible.trim().to_ascii_lowercase();
+        let prompt = has_summary_prompt(&entry.content_markdown);
+        let clipped = entry.content_markdown.trim_end().ends_with("[...]")
+            || entry.content_markdown.trim_end().ends_with("[…]");
+        if prompt || (clipped && text.chars().count() <= 400) {
+            explicit += 1;
+        }
+        if entry.has_content_body {
+            bodies += 1;
+        }
+        if entry.content_markdown.contains("](") {
+            linked += 1;
+        }
+        if !entry.has_content_body
+            && (text.is_empty() || text == entry.title.trim().to_ascii_lowercase())
         {
-            ellipsis_count += 1;
+            stubs += 1;
         }
     }
-    visible_lens.sort_unstable();
-    let median = visible_lens[visible_lens.len() / 2];
-    median < 450 || ellipsis_count * 2 >= entries.len()
+    // Tiny samples require unanimous explicit markers. Natural ellipses and
+    // length alone are weak evidence, especially for content-bearing feeds.
+    if bodies > 0 {
+        // Complete content tags raise the threshold even in a mixed feed.
+        return n >= 4 && explicit * 4 >= 3 * n;
+    }
+    if explicit >= 2 && explicit * 2 >= n && (n >= 4 || explicit == n) {
+        return true;
+    }
+    n >= 5 && bodies == 0 && linked * 2 < n && stubs * 4 >= n * 3
 }
 
 fn extract_entry_cover_image(
@@ -2758,9 +2977,13 @@ fn looks_like_html(content_type: Option<&str>, bytes: &[u8]) -> bool {
     trimmed.starts_with("<!doctype html") || trimmed.starts_with("<html") || trimmed.contains("<head")
 }
 
-fn decode_html_bytes_to_utf8(raw: &[u8], content_type: Option<&str>) -> Result<String, String> {
-    if raw.len() > MAX_HTTP_BODY_BYTES {
-        return Err("HTML response exceeds 5 MiB limit".to_string());
+fn decode_html_bytes(
+    raw: &[u8],
+    content_type: Option<&str>,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if raw.len() > max_bytes {
+        return Err(format!("HTML response exceeds {max_bytes} byte limit"));
     }
     if let Some(ct) = content_type {
         if let Some(charset) = extract_charset_from_content_type(ct) {
@@ -2798,10 +3021,10 @@ pub fn discover_feed_links_from_html(
     raw_html: &str,
     base_url_str: &str,
 ) -> Result<Vec<String>, String> {
-    if raw_html.len() > MAX_FULLTEXT_HTML_BYTES {
+    if raw_html.len() > MAX_HTTP_BODY_BYTES {
         return Err(format!(
             "HTML document exceeds {} byte discovery limit",
-            MAX_FULLTEXT_HTML_BYTES
+            MAX_HTTP_BODY_BYTES
         ));
     }
     let base_url = Url::parse(base_url_str).ok();
@@ -2898,12 +3121,15 @@ fn format_md_image(alt: &str, url: &str) -> String {
 
 fn sanitize_md_alt(alt: &str) -> String {
     let collapsed: String = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Truncate before escaping so a terminal escape pair cannot be split.
     collapsed
-        .replace('[', "\\[")
-        .replace(']', "\\]")
         .chars()
         .take(200)
-        .collect()
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('`', "\\`")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
 }
 
 fn strip_html_tags_bounded(raw: &str, max_raw_bytes: usize, max_chars: usize) -> String {
@@ -3067,12 +3293,28 @@ fn parse_srcset_candidates(raw: &str) -> Vec<(&str, Option<&str>)> {
     } else {
         raw
     };
+    let mut out = Vec::new();
+    visit_srcset(
+        input,
+        was_truncated,
+        MAX_SRCSET_CANDIDATES,
+        |url, desc, _| out.push((&input[url], desc)),
+    );
+    out
+}
+
+fn visit_srcset<'a>(
+    input: &'a str,
+    was_truncated: bool,
+    limit: usize,
+    mut visit: impl FnMut(std::ops::Range<usize>, Option<&'a str>, usize),
+) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut out = Vec::new();
+    let mut count = 0;
 
-    while i < len && out.len() < MAX_SRCSET_CANDIDATES {
+    while i < len && count < limit {
         // 1. Skip leading ASCII whitespace and stray commas
         while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
             i += 1;
@@ -3096,7 +3338,8 @@ fn parse_srcset_candidates(raw: &str) -> Vec<(&str, Option<&str>)> {
         if raw_url.ends_with(',') {
             let trimmed_url = raw_url.trim_end_matches(',');
             if !trimmed_url.is_empty() {
-                out.push((trimmed_url, None));
+                visit(url_start..url_start + trimmed_url.len(), None, i);
+                count += 1;
             }
             continue;
         }
@@ -3140,14 +3383,14 @@ fn parse_srcset_candidates(raw: &str) -> Vec<(&str, Option<&str>)> {
             Some(desc_slice)
         };
         if !raw_url.is_empty() {
-            out.push((raw_url, desc_opt));
+            visit(url_start..url_start + raw_url.len(), desc_opt, i);
+            count += 1;
         }
     }
-
-    out
 }
 
 fn pick_best_srcset_candidate(srcset: &str, base_url: Option<&Url>) -> Option<Url> {
+    let mut inline = None;
     let mut best_width_under_cap: Option<(f64, Url)> = None;
     let mut best_width_over_cap: Option<(f64, Url)> = None;
     let mut best_density_under_cap: Option<(f64, Url)> = None;
@@ -3160,6 +3403,13 @@ fn pick_best_srcset_candidate(srcset: &str, base_url: Option<&Url>) -> Option<Ur
         let Some(resolved) = resolve_safe_http_url(url_part, base_url) else {
             continue;
         };
+        if is_kuu_inline_url(resolved.as_str()) {
+            inline.get_or_insert(resolved);
+            continue;
+        }
+        if !is_remote_image_candidate(resolved.as_str()) {
+            continue;
+        }
         match desc {
             SrcsetDescriptor::Width(w) => {
                 if w <= PREFERRED_SRCSET_MAX_WIDTH {
@@ -3195,38 +3445,46 @@ fn pick_best_srcset_candidate(srcset: &str, base_url: Option<&Url>) -> Option<Ur
         .or(best_density_under_cap)
         .or(best_density_over_cap)
         .map(|(_, u)| u)
+        .or(inline)
 }
 
+const LAZY_IMAGE_ATTRS: &[&str] = &[
+    "data-actualsrc",
+    "data-original",
+    "data-src",
+    "data-lazy-src",
+    "data-url",
+    "data-echo",
+];
+const SRCSET_ATTRS: &[&str] = &["data-srcset", "data-lazy-srcset", "srcset"];
+
 fn extract_img_element_url(el: &scraper::node::Element, base_url: Option<&Url>) -> Option<Url> {
-    // Priority order: lazy-loading attributes first, then srcset best candidate, then src.
-    for attr_name in [
-        "data-src",
-        "data-original",
-        "data-actualsrc",
-        "data-lazy-src",
-    ] {
-        if let Some(val) = el.attr(attr_name) {
-            if let Some(resolved) = resolve_safe_http_url(val, base_url) {
-                return Some(resolved);
+    // Preprocessing turns data: into a temporary HTTP URL. Always defer it
+    // until the lazy, srcset and plain src remote candidates are exhausted.
+    let mut inline = None;
+    for attr in LAZY_IMAGE_ATTRS
+        .iter()
+        .chain(SRCSET_ATTRS)
+        .copied()
+        .chain(["src"])
+    {
+        let Some(value) = el.attr(attr) else {
+            continue;
+        };
+        let candidate = if SRCSET_ATTRS.contains(&attr) {
+            pick_best_srcset_candidate(value, base_url)
+        } else {
+            resolve_safe_http_url(value, base_url)
+        };
+        if let Some(url) = candidate {
+            if is_kuu_inline_url(url.as_str()) {
+                inline.get_or_insert(url);
+            } else if is_remote_image_candidate(url.as_str()) {
+                return Some(url);
             }
         }
     }
-
-    for srcset_attr in ["data-srcset", "srcset"] {
-        if let Some(srcset) = el.attr(srcset_attr) {
-            if let Some(best) = pick_best_srcset_candidate(srcset, base_url) {
-                return Some(best);
-            }
-        }
-    }
-
-    if let Some(src) = el.attr("src") {
-        if let Some(resolved) = resolve_safe_http_url(src, base_url) {
-            return Some(resolved);
-        }
-    }
-
-    None
+    inline
 }
 
 #[derive(Clone, Copy)]
@@ -3242,6 +3500,7 @@ struct MarkdownConverter<'a> {
     node_count: usize,
     image_urls: Vec<String>,
     seen_images: HashSet<String>,
+    slots: ImageSlots,
     list_stack: Vec<ListKind>,
     strip_boilerplate: bool,
 }
@@ -3256,6 +3515,11 @@ impl<'a> MarkdownConverter<'a> {
             node_count: 0,
             image_urls: Vec::new(),
             seen_images: HashSet::new(),
+            slots: if strip_boilerplate {
+                ImageSlots::fresh()
+            } else {
+                ImageSlots::default()
+            },
             list_stack: Vec::new(),
             strip_boilerplate,
         }
@@ -3277,7 +3541,7 @@ impl<'a> MarkdownConverter<'a> {
         if s.len() <= remaining {
             self.out.push_str(s);
         } else {
-            self.out.push_str(slice_utf8_prefix(s, remaining));
+            self.out.push_str(self.slots.bounded(s, remaining));
         }
     }
 
@@ -3301,8 +3565,25 @@ impl<'a> MarkdownConverter<'a> {
         }
     }
 
-    fn record_image(&mut self, url: String) {
-        if self.seen_images.insert(url.clone()) && self.image_urls.len() < MAX_IMAGES_PER_ARTICLE {
+    fn push_image(&mut self, alt: &str, url: String) {
+        if self.strip_boilerplate {
+            let marker = self.slots.insert(alt, url);
+            if marker.len() <= self.remaining_output_bytes() {
+                self.out.push_str(&marker);
+            }
+            return;
+        }
+        let token = format_md_image(&sanitize_md_alt(alt), &url);
+        self.ensure_blank_line();
+        if token.len() > self.remaining_output_bytes() {
+            return;
+        }
+        self.out.push_str(&token);
+        self.ensure_blank_line();
+        if self.image_urls.len() < MAX_IMAGES_PER_ARTICLE
+            && is_remote_image_candidate(&url)
+            && self.seen_images.insert(url.clone())
+        {
             self.image_urls.push(url);
         }
     }
@@ -3578,36 +3859,44 @@ impl<'a> MarkdownConverter<'a> {
                         }
                         if let Some(img_url) = extract_img_element_url(el, self.base_url) {
                             let url_str = img_url.to_string();
-                            let alt = sanitize_md_alt(el.attr("alt").unwrap_or(""));
-                            self.record_image(url_str.clone());
-                            self.ensure_blank_line();
-                            self.push_str(&format_md_image(&alt, &url_str));
-                            self.ensure_blank_line();
+                            self.push_image(el.attr("alt").unwrap_or(""), url_str);
                         }
                     }
                     "picture" => {
-                        // Prefer inner <img>, falling back to <source srcset> if <img> had no valid URL
-                        let before_imgs = self.image_urls.len();
-                        self.walk_children(node, depth);
-                        if self.image_urls.len() == before_imgs {
-                            for child in node.children() {
-                                if let Node::Element(child_el) = child.value() {
-                                    if child_el.name().eq_ignore_ascii_case("source") {
-                                        if let Some(srcset) = child_el.attr("srcset") {
-                                            if let Some(best) =
-                                                pick_best_srcset_candidate(srcset, self.base_url)
-                                            {
-                                                let url_str = best.to_string();
-                                                self.record_image(url_str.clone());
-                                                self.ensure_blank_line();
-                                                self.push_str(&format_md_image("", &url_str));
-                                                self.ensure_blank_line();
-                                                break;
-                                            }
+                        // One picture represents one image. A deferred inline
+                        // placeholder cannot mask a usable remote source.
+                        let mut fallback = None;
+                        let mut alt = "";
+                        let mut source = None;
+                        for child in node.children() {
+                            let Node::Element(el) = child.value() else {
+                                continue;
+                            };
+                            match el.name() {
+                                "img" if !is_tracking_pixel(el) => {
+                                    alt = el.attr("alt").unwrap_or("");
+                                    fallback = extract_img_element_url(el, self.base_url);
+                                    break;
+                                }
+                                "source" => {
+                                    if let Some(url) = extract_img_element_url(el, self.base_url) {
+                                        if source.as_ref().is_none_or(|prev: &Url| {
+                                            is_kuu_inline_url(prev.as_str())
+                                        }) {
+                                            source = Some(url);
                                         }
                                     }
                                 }
+                                _ => {}
                             }
+                        }
+                        if let Some(url) = fallback
+                            .as_ref()
+                            .filter(|u| !is_kuu_inline_url(u.as_str()))
+                            .or(source.as_ref())
+                            .or(fallback.as_ref())
+                        {
+                            self.push_image(alt, url.to_string());
                         }
                     }
                     "table" => {
@@ -3643,6 +3932,7 @@ impl<'a> MarkdownConverter<'a> {
             node_count: self.node_count,
             image_urls: std::mem::take(&mut self.image_urls),
             seen_images: std::mem::take(&mut self.seen_images),
+            slots: std::mem::take(&mut self.slots),
             list_stack: Vec::new(),
             strip_boilerplate: self.strip_boilerplate,
         };
@@ -3650,6 +3940,7 @@ impl<'a> MarkdownConverter<'a> {
         self.node_count = sub.node_count;
         self.image_urls = sub.image_urls;
         self.seen_images = sub.seen_images;
+        self.slots = sub.slots;
         sub.out
     }
 
@@ -3662,6 +3953,7 @@ impl<'a> MarkdownConverter<'a> {
             node_count: self.node_count,
             image_urls: std::mem::take(&mut self.image_urls),
             seen_images: std::mem::take(&mut self.seen_images),
+            slots: std::mem::take(&mut self.slots),
             list_stack: self.list_stack.clone(),
             strip_boilerplate: self.strip_boilerplate,
         };
@@ -3669,6 +3961,7 @@ impl<'a> MarkdownConverter<'a> {
         self.node_count = sub.node_count;
         self.image_urls = sub.image_urls;
         self.seen_images = sub.seen_images;
+        self.slots = sub.slots;
         sub.out
     }
 
@@ -3789,7 +4082,7 @@ impl<'a> MarkdownConverter<'a> {
                                         .replace('|', "\\|");
                                     let remain = max_table_bytes.saturating_sub(*collected_bytes);
                                     let bounded_cell =
-                                        slice_utf8_prefix(&single_line, remain).to_string();
+                                        self.slots.bounded(&single_line, remain).to_string();
                                     *collected_bytes = collected_bytes
                                         .saturating_add(bounded_cell.len().saturating_add(4));
                                     cells.push(bounded_cell);
@@ -4099,12 +4392,12 @@ fn html_to_markdown_with_images_budgeted(
     if let Some(raw_cover) = cover_image_url {
         if let Some(resolved_cover) = resolve_safe_http_url(raw_cover, base_url) {
             let cover_str = resolved_cover.to_string();
-            if !conv.seen_images.contains(&cover_str) {
+            if is_remote_image_candidate(&cover_str) && !conv.seen_images.contains(&cover_str) {
                 let prefix = format_md_image("", &cover_str);
                 markdown = if markdown.is_empty() {
                     prefix
                 } else {
-                    slice_utf8_prefix(&format!("{prefix}\n\n{markdown}"), cap).to_string()
+                    slice_markdown_prefix(&format!("{prefix}\n\n{markdown}"), cap).to_string()
                 };
                 image_urls.insert(0, cover_str);
                 image_urls.truncate(MAX_IMAGES_PER_ARTICLE);
@@ -4115,10 +4408,442 @@ fn html_to_markdown_with_images_budgeted(
     Ok(ConvertedMarkdown {
         markdown,
         image_urls,
+        slots: conv.slots,
     })
 }
 
-/// Extracts the primary article body from a full HTML page (<= 2 MiB) and converts it to
+pub(crate) struct PreprocessedFullTextHtml {
+    pub(crate) html: String,
+    pub(crate) inline_prefix: String,
+    pub(crate) inline_payloads: HashMap<String, String>,
+}
+
+pub(crate) struct MaterializedFullText {
+    pub(crate) markdown: String,
+    pub(crate) candidates: FullTextMedia,
+}
+
+fn skip_space(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
+}
+
+// Stream through tags and attribute values; never search arbitrary text for "data:".
+// All byte offsets used to slice strings are ASCII delimiters or end-of-input.
+fn visit_image_attributes(html: &str, mut visit: impl FnMut(std::ops::Range<usize>, bool, bool)) {
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    let mut protected = Vec::<String>::new();
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let raw = protected
+            .last()
+            .filter(|tag| !matches!(tag.as_str(), "pre" | "code"));
+        if let Some(tag) = raw {
+            // Script and raw text may contain arbitrary '<', quotes and fake tags.
+            if bytes.get(i + 1) != Some(&b'/')
+                || !bytes
+                    .get(i + 2..i + 2 + tag.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(tag.as_bytes()))
+            {
+                i += 1;
+                continue;
+            }
+        } else if bytes[i..].starts_with(b"<!--") {
+            let Some(end) = html[i + 4..].find("-->") else {
+                break;
+            };
+            i += 4 + end + 3;
+            continue;
+        }
+        i += 1;
+        let closing = bytes.get(i) == Some(&b'/');
+        if closing {
+            i += 1;
+        }
+        if !bytes
+            .get(i)
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'!' | b'?'))
+        {
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/')
+        {
+            i += 1;
+        }
+        let tag = html[start..i].to_ascii_lowercase();
+        if raw.is_some_and(|t| t != &tag) {
+            continue;
+        }
+        let image = !closing && protected.is_empty() && matches!(tag.as_str(), "img" | "source");
+        if closing {
+            if protected.last() == Some(&tag) {
+                protected.pop();
+            }
+        } else if matches!(
+            tag.as_str(),
+            "script" | "style" | "pre" | "code" | "textarea" | "title" | "noscript"
+        ) {
+            protected.push(tag);
+        }
+        while i < bytes.len() {
+            i = skip_space(bytes, i);
+            let Some(&b) = bytes.get(i) else { break };
+            if b == b'>' {
+                i += 1;
+                break;
+            }
+            if matches!(b, b'/' | b'=') {
+                i += 1;
+                continue;
+            }
+            let key = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'>' | b'/')
+            {
+                i += 1;
+            }
+            let name = html[key..i].to_ascii_lowercase();
+            i = skip_space(bytes, i);
+            if bytes.get(i) != Some(&b'=') {
+                continue;
+            }
+            i = skip_space(bytes, i + 1);
+            let quoted = matches!(bytes.get(i), Some(b'\'' | b'"'));
+            let range = if let Some(&quote @ (b'\'' | b'"')) = bytes.get(i) {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i == bytes.len() {
+                    break;
+                }
+                i += 1;
+                start..i - 1
+            } else {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                start..i
+            };
+            if image {
+                if name == "src" || LAZY_IMAGE_ATTRS.contains(&name.as_str()) {
+                    visit(range, false, quoted)
+                } else if SRCSET_ATTRS.contains(&name.as_str()) {
+                    visit(range, true, quoted)
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn preprocess_fulltext_html_inline_data_uris(
+    raw_html: &str,
+) -> Result<PreprocessedFullTextHtml, String> {
+    let mut nonce = [0; 16];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let inline_prefix = format!("https://{KUU_INLINE_MEDIA_HOST}/{}/", hex::encode(nonce));
+    let mut html = String::with_capacity(raw_html.len().min(MAX_FULLTEXT_HTML_BYTES));
+    let mut inline_payloads = HashMap::new();
+    let mut dedup = HashMap::<&str, String>::new();
+    let mut remaining = MAX_TOTAL_INLINE_DECODED_BYTES;
+    let mut copied = 0;
+
+    let mut rewrite = |range: std::ops::Range<usize>, candidate_end: usize, quote_empty: bool| {
+        let url = raw_html[range.clone()].trim_ascii();
+        if !url
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"data:image/"))
+        {
+            return;
+        }
+        html.push_str(&raw_html[copied..range.start]);
+        // Discard a rejected candidate's descriptor too, so "2x" cannot
+        // accidentally become a relative image URL.
+        copied = candidate_end;
+        let before = html.len();
+        if quote_empty {
+            html.push_str("\"\"");
+        }
+        let Some((header, payload)) = url[11..].split_once(',') else {
+            return;
+        };
+        let mut parts = header.split(';');
+        if !matches!(
+            parts
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str(),
+            "png" | "jpeg" | "jpg" | "gif" | "webp"
+        ) || !parts.any(|p| p.trim().eq_ignore_ascii_case("base64"))
+            || payload.is_empty()
+        {
+            return;
+        }
+        if let Some(placeholder) = dedup.get(payload) {
+            copied = range.end;
+            html.truncate(before);
+            html.push_str(placeholder);
+            return;
+        }
+        let symbols = payload.bytes().filter(|c| !c.is_ascii_whitespace());
+        let pad = symbols.clone().rev().take_while(|&c| c == b'=').count();
+        let estimate = (symbols.count().saturating_sub(pad) * 3) / 4;
+        if pad > 2
+            || estimate > MAX_IMAGE_BYTES.min(remaining)
+            || inline_payloads.len() >= MAX_INLINE_DATA_IMAGES
+        {
+            return;
+        }
+        // 32 nonce digits + '/' + 38 digits = 'sha256/' + 64 hex digits.
+        let placeholder = format!("{inline_prefix}{:038}", inline_payloads.len());
+        copied = range.end;
+        html.truncate(before);
+        html.push_str(&placeholder);
+        dedup.insert(payload, placeholder.clone());
+        inline_payloads.insert(placeholder, payload.to_owned());
+        remaining -= estimate;
+    };
+    visit_image_attributes(raw_html, |range, srcset, quoted| {
+        if srcset {
+            let base = range.start;
+            visit_srcset(&raw_html[range], false, usize::MAX, |url, _, end| {
+                rewrite(base + url.start..base + url.end, base + end, !quoted)
+            });
+        } else {
+            let end = range.end;
+            rewrite(range, end, !quoted);
+        }
+    });
+    html.push_str(&raw_html[copied..]);
+    if html.len() > MAX_FULLTEXT_HTML_BYTES {
+        return Err(format!(
+            "Full-text HTML exceeds {MAX_FULLTEXT_HTML_BYTES} byte budget"
+        ));
+    }
+    Ok(PreprocessedFullTextHtml {
+        html,
+        inline_prefix,
+        inline_payloads,
+    })
+}
+
+fn decode_base64_bounded(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len().min(max_decoded_bytes.saturating_mul(4) / 3 + 4));
+    let mut pad_count = 0usize;
+
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad_count += 1;
+            if pad_count > 2 {
+                return Err("Invalid base64 padding".to_string());
+            }
+            continue;
+        }
+        if pad_count > 0 {
+            return Err("Non-padding character after base64 padding".to_string());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("Invalid base64 character".to_string()),
+        };
+        vals.push(v);
+        // Check decoded byte upper bound early to fail fast on oversized payloads.
+        let est = (vals.len() / 4) * 3;
+        if est > max_decoded_bytes {
+            return Err(format!(
+                "Decoded base64 exceeds {max_decoded_bytes} byte limit"
+            ));
+        }
+    }
+
+    let total_symbols = vals.len() + pad_count;
+    if total_symbols == 0
+        || (pad_count > 0 && !total_symbols.is_multiple_of(4))
+        || vals.len() % 4 == 1
+    {
+        return Err("Invalid base64 length".to_string());
+    }
+
+    let mut out = Vec::with_capacity(((vals.len() * 3) / 4).min(max_decoded_bytes));
+    let mut idx = 0usize;
+    while idx + 4 <= vals.len() {
+        let a = vals[idx] as u32;
+        let b = vals[idx + 1] as u32;
+        let c = vals[idx + 2] as u32;
+        let d = vals[idx + 3] as u32;
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        if out.len() + 3 > max_decoded_bytes {
+            return Err(format!(
+                "Decoded base64 exceeds {max_decoded_bytes} byte limit"
+            ));
+        }
+        out.push(((triple >> 16) & 0xff) as u8);
+        out.push(((triple >> 8) & 0xff) as u8);
+        out.push((triple & 0xff) as u8);
+        idx += 4;
+    }
+
+    let rem = vals.len() - idx;
+    if rem == 2 {
+        let a = vals[idx] as u32;
+        let b = vals[idx + 1] as u32;
+        if out.len() + 1 > max_decoded_bytes {
+            return Err(format!(
+                "Decoded base64 exceeds {max_decoded_bytes} byte limit"
+            ));
+        }
+        out.push((((a << 2) | (b >> 4)) & 0xff) as u8);
+    } else if rem == 3 {
+        let a = vals[idx] as u32;
+        let b = vals[idx + 1] as u32;
+        let c = vals[idx + 2] as u32;
+        if out.len() + 2 > max_decoded_bytes {
+            return Err(format!(
+                "Decoded base64 exceeds {max_decoded_bytes} byte limit"
+            ));
+        }
+        out.push((((a << 2) | (b >> 4)) & 0xff) as u8);
+        out.push((((b << 4) | (c >> 2)) & 0xff) as u8);
+    }
+
+    Ok(out)
+}
+
+// Grammar-independent, forward-only expansion. Only the per-extraction
+// markers can authorize a download. Dropped cells, examples and malformed
+// Markdown cannot grant, hide or reorder an image by mentioning its URL.
+fn expand_image_slots(
+    markdown: &str,
+    slots: &ImageSlots,
+    inline_prefix: &str,
+    payloads: &HashMap<String, String>,
+    budget: &mut InlineBudget,
+) -> Result<MaterializedFullText, String> {
+    if slots.prefix.is_empty() || markdown.len() > MAX_MARKDOWN_BYTES {
+        return Err("Invalid full-text slot envelope".into());
+    }
+    let mut candidates = FullTextMedia::default();
+    let mut seen = HashSet::<String>::new();
+    let mut by_raw = HashMap::<[u8; 32], Option<String>>::new();
+    let mut by_token = HashMap::<&str, Option<String>>::new();
+    let mut remaining = MAX_TOTAL_INLINE_DECODED_BYTES;
+    let mut out = String::with_capacity(markdown.len());
+    let mut rest = markdown;
+    while let Some((text, after)) = rest.split_once(&slots.prefix) {
+        out.push_str(text);
+        let n = after.bytes().take(5).take_while(u8::is_ascii_digit).count();
+        if n == 0 || after.as_bytes().get(n) != Some(&b'Z') {
+            return Err("Malformed image slot".into());
+        }
+        let id = after[..n]
+            .parse::<usize>()
+            .map_err(|_| "Invalid image slot ID")?;
+        rest = &after[n + 1..];
+        let slot = slots
+            .entries
+            .get(id)
+            .filter(|s| s.slot_id == id)
+            .ok_or("Unknown image slot")?;
+        let url = slot.url.as_str();
+        let alt = sanitize_md_alt(&slot.alt);
+        // Reserve all remaining prose and markers. Admission must happen
+        // before decoding or linking an asset. SHA and nonce URLs have equal length.
+        let room = MAX_MARKDOWN_BYTES.saturating_sub(out.len() + rest.len());
+        if slot.inline {
+            const INLINE_TOKEN_OVERHEAD: usize = "![](<>)".len()
+                + "https://".len()
+                + "/sha256/".len()
+                + KUU_INLINE_MEDIA_HOST.len()
+                + 64;
+            if !url.starts_with(inline_prefix) || alt.len() + INLINE_TOKEN_OVERHEAD > room {
+                continue;
+            }
+            if !by_token.contains_key(url) && seen.len() >= MAX_IMAGES_PER_ARTICLE {
+                continue;
+            }
+            let replacement = by_token.entry(url).or_insert_with(|| {
+                let payload = payloads.get(url)?;
+                let raw = decode_base64_bounded(payload, remaining.min(MAX_IMAGE_BYTES)).ok()?;
+                remaining -= raw.len();
+                let digest: [u8; 32] = Sha256::digest(&raw).into();
+                by_raw
+                    .entry(digest)
+                    .or_insert_with(|| {
+                        let image = prepare_inline_image(&raw, budget).ok()?;
+                        let target = image.media.original_url.clone();
+                        if seen.insert(target.clone()) {
+                            candidates.ordered_urls.push(target.clone());
+                            candidates.inline.push(image);
+                        }
+                        Some(target)
+                    })
+                    .clone()
+            });
+            if let Some(target) = replacement {
+                out.push_str(&format_md_image(&alt, target));
+            }
+        } else if is_remote_image_candidate(url)
+            && (seen.len() < MAX_IMAGES_PER_ARTICLE || seen.contains(url))
+        {
+            let image = format_md_image(&alt, url);
+            if image.len() > room {
+                continue;
+            }
+            out.push_str(&image);
+            if seen.insert(url.to_owned()) {
+                candidates.ordered_urls.push(url.to_owned());
+                candidates.remote_urls.push(url.to_owned());
+            }
+        }
+    }
+    out.push_str(rest);
+    if out.len() > MAX_MARKDOWN_BYTES || out.contains(&slots.prefix) || out.contains(inline_prefix)
+    {
+        return Err("Invalid final Markdown or unresolved image marker".into());
+    }
+    Ok(MaterializedFullText {
+        markdown: out,
+        candidates,
+    })
+}
+
+pub(crate) async fn finalize_fulltext(
+    converted: ConvertedMarkdown,
+    prefix: String,
+    payloads: HashMap<String, String>,
+) -> Result<MaterializedFullText, String> {
+    run_media_cpu(move || {
+        expand_image_slots(
+            &converted.markdown,
+            &converted.slots,
+            &prefix,
+            &payloads,
+            &mut InlineBudget::default(),
+        )
+    })
+    .await
+}
+
+/// Extracts the primary article body from a full HTML page (<= 4 MiB) and converts it to
 /// Markdown + image URLs using the same bounded DOM converter.
 pub fn extract_main_html_and_convert(
     raw_html: &str,
@@ -4133,14 +4858,6 @@ pub fn extract_main_html_and_convert(
 
     let base_url = Url::parse(page_url_str).ok();
     let doc = Html::parse_document(raw_html);
-
-    let og_image = Selector::parse("meta[property='og:image'], meta[name='twitter:image']")
-        .ok()
-        .and_then(|sel| {
-            doc.select(&sel)
-                .find_map(|el| el.value().attr("content").map(|s| s.trim().to_string()))
-        })
-        .filter(|s| !s.is_empty());
 
     let best_node = select_best_article_container(&doc);
     let fell_back_to_body = best_node.is_none();
@@ -4158,8 +4875,7 @@ pub fn extract_main_html_and_convert(
         }
     }
 
-    let mut markdown = normalize_markdown_whitespace(&conv.out, MAX_MARKDOWN_BYTES);
-    let mut image_urls = conv.image_urls;
+    let markdown = normalize_markdown_whitespace(&conv.out, MAX_MARKDOWN_BYTES);
 
     // P1-1 & P1-5: O(n) linear visible-text check + non-link prose quality gate.
     // Rejects pure link directories (e.g. <ul><li><a> long titles) and nav/footer dumps
@@ -4176,25 +4892,12 @@ pub fn extract_main_html_and_convert(
         }
     }
 
-    if image_urls.is_empty() {
-        if let Some(raw_cover) = og_image.as_deref() {
-            if let Some(resolved_cover) = resolve_safe_http_url(raw_cover, base_url.as_ref()) {
-                let cover_str = resolved_cover.to_string();
-                let prefix = format_md_image("", &cover_str);
-                markdown = if markdown.is_empty() {
-                    prefix
-                } else {
-                    slice_utf8_prefix(&format!("{prefix}\n\n{markdown}"), MAX_MARKDOWN_BYTES)
-                        .to_string()
-                };
-                image_urls.insert(0, cover_str);
-            }
-        }
-    }
-
+    // Only actual body images can authorize a full-text download. Do not
+    // synthesize an image from page metadata when the article is text-only.
     Ok(ConvertedMarkdown {
         markdown,
-        image_urls,
+        image_urls: conv.image_urls,
+        slots: conv.slots,
     })
 }
 
@@ -4438,7 +5141,12 @@ fn select_best_article_container<'a>(doc: &'a Html) -> Option<ElementRef<'a>> {
                 continue;
             }
             let (s, _) = score_element(el);
-            if s >= 160 && best_fallback.as_ref().map(|(bs, _)| s > *bs).unwrap_or(true) {
+            if s >= 160
+                && best_fallback
+                    .as_ref()
+                    .map(|(bs, _)| s > *bs)
+                    .unwrap_or(true)
+            {
                 best_fallback = Some((s, el));
             }
         }
@@ -4479,10 +5187,8 @@ pub fn parse_opml_outlines(xml_content: &str) -> Result<Vec<OpmlFeedOutline>, St
                 if key.eq_ignore_ascii_case("xmlurl") {
                     if !trimmed.is_empty() {
                         if trimmed.len() > MAX_URL_BYTES {
-                            xml_url = Some((
-                                sanitize_url_for_log(slice_utf8_prefix(trimmed, 200)),
-                                true,
-                            ));
+                            xml_url =
+                                Some((sanitize_url_for_log(slice_utf8_prefix(trimmed, 200)), true));
                         } else {
                             xml_url = Some((trimmed.to_string(), false));
                         }
@@ -4529,9 +5235,7 @@ pub fn parse_opml_outlines(xml_content: &str) -> Result<Vec<OpmlFeedOutline>, St
                     let (xml_url, name, html_url, description) = extract_outline(&e);
                     if let Some((url, exceeded)) = xml_url {
                         if outlines.len() >= MAX_OPML_FEEDS {
-                            return Err(format!(
-                                "OPML 订阅源数量超过 {MAX_OPML_FEEDS} 个上限"
-                            ));
+                            return Err(format!("OPML 订阅源数量超过 {MAX_OPML_FEEDS} 个上限"));
                         }
                         let folder = current_folder(&folder_stack);
                         outlines.push(OpmlFeedOutline {
@@ -4559,9 +5263,7 @@ pub fn parse_opml_outlines(xml_content: &str) -> Result<Vec<OpmlFeedOutline>, St
                     let (xml_url, name, html_url, description) = extract_outline(&e);
                     if let Some((url, exceeded)) = xml_url {
                         if outlines.len() >= MAX_OPML_FEEDS {
-                            return Err(format!(
-                                "OPML 订阅源数量超过 {MAX_OPML_FEEDS} 个上限"
-                            ));
+                            return Err(format!("OPML 订阅源数量超过 {MAX_OPML_FEEDS} 个上限"));
                         }
                         let folder = current_folder(&folder_stack);
                         outlines.push(OpmlFeedOutline {
@@ -4676,6 +5378,41 @@ pub fn export_opml_xml(feeds: &[FeedItem]) -> String {
     xml.push_str("  </body>\n");
     xml.push_str("</opml>\n");
     xml
+}
+
+#[cfg(test)]
+pub(crate) fn simple_base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < data.len() {
+        let b0 = data[i] as u32;
+        let b1 = if i + 1 < data.len() {
+            data[i + 1] as u32
+        } else {
+            0
+        };
+        let b2 = if i + 2 < data.len() {
+            data[i + 2] as u32
+        } else {
+            0
+        };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if i + 1 < data.len() {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if i + 2 < data.len() {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        i += 3;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -7413,13 +8150,13 @@ mod tests {
     <title>共鸣，在掌控之外</title>
     <link>{o}/posts/1</link>
     <guid>{o}/posts/1</guid>
-    <description>同是古镇，为何一个让人念念不忘？</description>
+    <description>同是古镇，为何一个让人念念不忘？阅读全文</description>
   </item>
   <item>
     <title>推到极致</title>
     <link>{o}/posts/2</link>
     <guid>{o}/posts/2</guid>
-    <description>极端测试的价值在于测出天花板。</description>
+    <description>极端测试的价值在于测出天花板。继续阅读</description>
   </item>
 </channel></rss>"#
                         )
@@ -7463,7 +8200,11 @@ mod tests {
         assert_eq!(page_before.items.len(), 2);
         let first_id = page_before.items[0].id.clone();
         assert_eq!(
-            db.get_article(first_id.clone()).await.unwrap().unwrap().content_revision,
+            db.get_article(first_id.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .content_revision,
             1
         );
 
@@ -7478,7 +8219,10 @@ mod tests {
         .await
         .unwrap();
         svc.clear_attempted_auto_fulltext(&added_opt_out.feed.id);
-        let ref_res = svc.refresh_feed(added_opt_out.feed.id.clone()).await.unwrap();
+        let ref_res = svc
+            .refresh_feed(added_opt_out.feed.id.clone())
+            .await
+            .unwrap();
         assert!(ref_res.error.is_none());
 
         for item in &page_before.items {
@@ -7965,7 +8709,10 @@ done
         let art_ok = seed_article("g1", "/worker-ok").await;
         let res_ok = svc.fetch_article_full_text(art_ok, 1).await.unwrap();
         assert!(res_ok.upgraded);
-        assert!(res_ok.article.content_markdown.contains("Fake Defuddle Worker"));
+        assert!(res_ok
+            .article
+            .content_markdown
+            .contains("Fake Defuddle Worker"));
 
         // 2. Worker rejects -> seamlessly falls back to Rust extractor
         let art_fb = seed_article("g2", "/worker-reject-good").await;
@@ -7976,7 +8723,10 @@ done
         // 3. Worker rejects AND Rust raw <body> fallback detects nav dump -> fails without overwriting summary
         let art_nav = seed_article("g3", "/worker-reject-nav").await;
         let res_nav = svc.fetch_article_full_text(art_nav.clone(), 1).await;
-        assert!(res_nav.is_err(), "nav dump should be rejected by Rust quality gate");
+        assert!(
+            res_nav.is_err(),
+            "nav dump should be rejected by Rust quality gate"
+        );
         let kept = db.get_article(art_nav).await.unwrap().unwrap();
         assert_eq!(kept.content_markdown, "短摘要");
         assert_eq!(kept.content_revision, 1);
@@ -7986,7 +8736,9 @@ done
         let link_dir_items: String = (1..=12)
             .map(|i| format!(r#"<li><a href="/p/{i}">深入理解本地优先桌面阅读器与缓存架构设计第{i}篇专题文章</a></li>"#))
             .collect();
-        let link_dir_html = format!("<!doctype html><html><body><article><ul>{link_dir_items}</ul></article></body></html>");
+        let link_dir_html = format!(
+            "<!doctype html><html><body><article><ul>{link_dir_items}</ul></article></body></html>"
+        );
         assert!(
             extract_main_html_and_convert(&link_dir_html, "https://example.com/archive").is_err(),
             "pure <ul><li><a> link directory must be rejected"
@@ -7996,7 +8748,11 @@ done
             "<!doctype html><html><body><ul>{link_dir_items}</ul><footer><p>{footer_disclaimer}</p></footer></body></html>"
         );
         assert!(
-            extract_main_html_and_convert(&link_dir_with_footer, "https://example.com/archive-footer").is_err(),
+            extract_main_html_and_convert(
+                &link_dir_with_footer,
+                "https://example.com/archive-footer"
+            )
+            .is_err(),
             "link directory with long <footer> disclaimer must still be rejected"
         );
         // P1-1: Nested <div> inside <footer> MUST NOT be picked as a standalone article container
@@ -8004,11 +8760,16 @@ done
             "<!doctype html><html><body><ul>{link_dir_items}</ul><footer><div><p>{footer_disclaimer}</p></div></footer></body></html>"
         );
         assert!(
-            extract_main_html_and_convert(&link_dir_with_footer_div, "https://example.com/archive-footer-div").is_err(),
+            extract_main_html_and_convert(
+                &link_dir_with_footer_div,
+                "https://example.com/archive-footer-div"
+            )
+            .is_err(),
             "link directory with <footer><div><p> disclaimer must not select footer div as article"
         );
         // P2-1(R4): Sibling <article> with huge <footer> disclaimer MUST NOT outscore real <article>
-        let huge_footer = "免责声明页脚文本内容仅用于占位测试，不应计入候选容器正文评分。".repeat(80);
+        let huge_footer =
+            "免责声明页脚文本内容仅用于占位测试，不应计入候选容器正文评分。".repeat(80);
         let competing_articles = format!(
             r#"<!doctype html><html><body>
                 <article><p>这是真正的高质量正文段落，内容完整清晰，讲述本地优先桌面阅读器如何兼顾极速搜索与温润排版，字数约三百字确保满足基础门槛。</p><p>第二段继续阐述设计细节，避免任何页脚或免责声明喧宾夺主抢走正文容器选择权。</p></article>
@@ -8018,7 +8779,9 @@ done
         let extracted_competing =
             extract_main_html_and_convert(&competing_articles, "https://example.com/compete")
                 .expect("real sibling article must win over footer-only sibling");
-        assert!(extracted_competing.markdown.contains("真正的高质量正文段落"));
+        assert!(extracted_competing
+            .markdown
+            .contains("真正的高质量正文段落"));
         assert!(!extracted_competing.markdown.contains("免责声明页脚文本"));
 
         // P2-1(R5): Sibling <article> with huge `<span class="comments">` INSIDE `<p>` must not
@@ -8044,5 +8807,957 @@ done
         assert_eq!(normalized, nested_fence);
 
         worker_client.shutdown().await;
+    }
+
+    #[test]
+    fn rejected_unquoted_image_preserves_next_attribute() {
+        for attr in ["src", "data-original", "srcset", "data-srcset"] {
+            let page = format!("<img {attr}=data:image/svg+xml;base64,AAAA alt=diagram>");
+            let out = preprocess_fulltext_html_inline_data_uris(&page).unwrap();
+            assert_eq!(out.html, format!("<img {attr}=\"\" alt=diagram>"));
+        }
+    }
+
+    #[test]
+    fn metadata_and_literal_prose_do_not_authorize_fulltext_downloads() {
+        let page = format!(
+            r#"<head><meta property="og:image" content="https://cdn.site/cover.png"></head>
+            <article><p>{}</p><p>![fake](https://cdn.site/prose.png)</p></article>"#,
+            "这篇文章用纯文本示例解释如何编写图片链接。".repeat(10)
+        );
+        let output = extract_main_html_and_convert(&page, "https://blog.site/").unwrap();
+        assert!(output.image_urls.is_empty());
+        assert!(output.markdown.contains("prose.png"));
+    }
+
+    #[tokio::test]
+    async fn real_images_survive_nested_fences_prose_and_escaped_alt() {
+        let raw = format!(
+            r#"<article><p>{}</p>
+            <blockquote><ol><li><ul><li><pre><code class="language-md">![示例](https://cdn.site/example.png)</code></pre></li></ul></li></ol></blockquote>
+            <p>Literal ![fake](https://cdn.site/prose.png) and ![later](https://cdn.site/later.png)</p>
+            <img src="https://cdn.site/real.png">
+            <ul><li><img alt="按下 ` 键" src="data:image/png;base64,{}"></li></ul>
+            <table><tr><td>例图<img alt="结尾\" src="data:image/png;base64,{}"></td></tr></table>
+            <img src="https://cdn.site/later.png"></article>"#,
+            "正文中通过独立的图片和示例讲解代码格式。".repeat(12),
+            png_fixture(8, 9),
+            png_fixture(9, 10)
+        );
+        let page = preprocess_fulltext_html_inline_data_uris(&raw).unwrap();
+        let converted = extract_main_html_and_convert(&page.html, "https://blog.site").unwrap();
+        let result = finalize_fulltext(converted, page.inline_prefix.clone(), page.inline_payloads)
+            .await
+            .unwrap();
+        assert!(result.markdown.contains("example.png") && result.markdown.contains("prose.png"));
+        assert!(!result.markdown.contains(&page.inline_prefix));
+        assert_eq!(
+            result.candidates.remote_urls,
+            ["https://cdn.site/real.png", "https://cdn.site/later.png"]
+        );
+        assert_eq!(result.candidates.inline.len(), 2, "{}", result.markdown);
+        assert_eq!(
+            result.candidates.ordered_urls[0],
+            "https://cdn.site/real.png"
+        );
+        for image in result.candidates.inline {
+            assert!(result.markdown.contains(&image.media.original_url));
+        }
+    }
+
+    #[test]
+    fn list_fences_and_code_spans_never_authorize_markdown_targets() {
+        let md = "> 1. - ```md\n>     ![code](https://cdn.site/inside)\n>     ```\n- ~~~\n![x](https://cdn.site/tilde)\n  ~~~\n``code ` ![x](https://cdn.site/span)``\n![按下 ` 键](<https://cdn.site/real>)";
+        let slots = ImageSlots::fresh();
+        let result = expand_image_slots(
+            md,
+            &slots,
+            "nonce",
+            &HashMap::new(),
+            &mut InlineBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(md, result.markdown);
+        assert!(result.candidates.remote_urls.is_empty());
+    }
+
+    async fn fulltext_slots_fixture(body: &str) -> MaterializedFullText {
+        let raw = format!(
+            "<article><p>{}</p>{body}</article>",
+            "图文教程需要完整的正文和真实图片。".repeat(16)
+        );
+        let prep = preprocess_fulltext_html_inline_data_uris(&raw).unwrap();
+        let converted = extract_main_html_and_convert(&prep.html, "https://blog.site/").unwrap();
+        let prefix = converted.slots.prefix.clone();
+        let result = finalize_fulltext(converted, prep.inline_prefix.clone(), prep.inline_payloads)
+            .await
+            .unwrap();
+        assert!(!result.markdown.contains(&prefix));
+        assert!(!result.markdown.contains(&prep.inline_prefix));
+        result
+    }
+
+    #[tokio::test]
+    async fn mixed_link_labels_expand_inline_and_remote_slots() {
+        let result = fulltext_slots_fixture(&format!(
+            r#"<a href="/detail">查看图示 <img src="data:image/png;base64,{}"></a>
+            <a href="/detail">查看图示 <img alt="照片" src="https://cdn.site/pic.png"></a>"#,
+            png_fixture(20, 18)
+        ))
+        .await;
+        assert_eq!(result.candidates.inline.len(), 1);
+        assert_eq!(result.candidates.remote_urls, ["https://cdn.site/pic.png"]);
+        assert!(
+            result
+                .markdown
+                .contains("[查看图示 ![](<https://kuu-inline.invalid/sha256/"),
+            "{}",
+            result.markdown
+        );
+        assert!(result
+            .markdown
+            .contains("[查看图示 ![照片](<https://cdn.site/pic.png>)](https://blog.site/detail)"));
+    }
+
+    #[tokio::test]
+    async fn discarded_column_cannot_authorize_same_url_in_prose() {
+        let result = fulltext_slots_fixture(&format!(
+            r#"<p>![demo](https://cdn.site/x.png)</p><table><tr>{}<td><img src="https://cdn.site/x.png"></td></tr></table>"#,
+            "<td>keep</td>".repeat(64)
+        )).await;
+        assert!(result.markdown.contains("![demo](https://cdn.site/x.png)"));
+        assert!(result.candidates.ordered_urls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unclosed_markdown_never_swallows_real_image_slot() {
+        let result = fulltext_slots_fixture(
+            r#"<p>![](&lt;https://broken.example/a<img src="https://cdn.site/real.png"></p>"#,
+        )
+        .await;
+        assert!(
+            result
+                .markdown
+                .contains("![](<https://broken.example/a![](<https://cdn.site/real.png>)"),
+            "{}",
+            result.markdown
+        );
+        assert_eq!(result.candidates.remote_urls, ["https://cdn.site/real.png"]);
+    }
+
+    #[tokio::test]
+    async fn lazy_aliases_keep_real_images_over_inline_placeholders() {
+        let png = png_fixture(1, 1);
+        let result = fulltext_slots_fixture(&format!(
+            r#"<img data-url="data:image/png;base64,{png}" src="/a.png">
+            <img data-echo="/b.png" src="data:image/png;base64,{png}">
+            <img data-lazy-srcset="data:image/png;base64,{png} 2x, /c.png 1x">
+            <picture><source data-lazy-srcset="/d.png 1x"><img src="data:image/png;base64,{png}"></picture>
+            <img data-url="data:image/png;base64,{}">
+            <img data-echo="data:image/png;base64,{}">
+            <img data-lazy-srcset="data:image/png;base64,{} 1x">"#,
+            png_fixture(11,11),png_fixture(12,12),png_fixture(13,13)
+        )).await;
+        assert_eq!(
+            result.candidates.remote_urls,
+            [
+                "https://blog.site/a.png",
+                "https://blog.site/b.png",
+                "https://blog.site/c.png",
+                "https://blog.site/d.png"
+            ]
+        );
+        assert_eq!(result.candidates.inline.len(), 3);
+        assert!(!result.markdown.contains("base64"));
+    }
+
+    #[test]
+    fn chinese_prompt_needs_structure_not_sentence_suffix() {
+        for text in [
+            "明天我会继续阅读。",
+            "我打算阅读全文",
+            "欢迎大家查看原文。",
+            "想阅读更多",
+        ] {
+            assert!(!has_summary_prompt(text));
+        }
+        for text in [
+            "正文…阅读更多",
+            "正文\n继续阅读",
+            "正文[阅读全文](https://blog.site/full)",
+            "查看原文",
+        ] {
+            assert!(has_summary_prompt(text));
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_404_notifies_promoted_cover_before_slow_c_and_again_after_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (sent, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let queue = MediaCacheQueue::notifying_queue_for_test(
+            db.clone(),
+            Arc::new(move |id| {
+                sent.send(id.to_owned()).unwrap();
+            }),
+        );
+        let svc = RssService::new_allow_loopback_for_test(db.clone(), queue.clone(), None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let xml = format!(
+            r#"<rss version="2.0"><channel><title>Cover order</title><link>{base}/</link>
+            <item><guid>ranked</guid><title>Ranked</title><link>{base}/article</link>
+            <description>Stub</description></item></channel></rss>"#
+        );
+        let page = format!(
+            r#"<article><p>{}</p><img src="/a.png">
+            <img src="data:image/png;base64,{}"><img src="/c.png"></article>"#,
+            "The full article includes three different pictures in document order. ".repeat(10),
+            png_fixture(18, 16)
+        );
+        let third = decode_base64_bounded(&png_fixture(23, 30), MAX_IMAGE_BYTES).unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let gate = release.clone();
+        let app = axum::Router::new()
+            .route("/feed", axum::routing::get(move || async move { xml }))
+            .route("/article", axum::routing::get(move || async move { page }))
+            .route(
+                "/a.png",
+                axum::routing::get(|| async { axum::http::StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/c.png",
+                axum::routing::get(move || async move {
+                    signal.notify_one();
+                    gate.notified().await;
+                    third
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let feed = svc
+            .add_feed(AddFeedInput {
+                url: format!("{base}/feed"),
+                folder: None,
+                fetch_interval_min: None,
+                fetch_full_text: Some(true),
+            })
+            .await
+            .unwrap()
+            .feed;
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .unwrap();
+        let id = db
+            .list_articles(crate::models::ArticleListQuery {
+                feed_id: Some(feed.id),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .items[0]
+            .id
+            .clone();
+        let first = db.get_article(id.clone()).await.unwrap().unwrap();
+        assert_eq!(first.media_map.len(), 1);
+        let inline = first.media_map.values().next().unwrap();
+        assert!(is_kuu_inline_url(&inline.original_url));
+        assert_eq!(first.summary.lead_image_hash.as_ref(), Some(&inline.sha256));
+        assert_eq!(events.try_recv().unwrap(), id);
+        assert!(events.try_recv().is_err());
+        release.notify_one();
+        assert!(queue.wait_until_idle(Duration::from_secs(5)).await);
+        assert_eq!(events.try_recv().unwrap(), id);
+        assert!(events.try_recv().is_err());
+        let last = db.get_article(id).await.unwrap().unwrap();
+        assert!(last.media_map.contains_key(&format!("{base}/c.png")));
+        assert_eq!(last.summary.lead_image_hash.as_ref(), Some(&inline.sha256));
+    }
+
+    #[tokio::test]
+    async fn rss_summary_filters_invalid_before_budget_and_queue_matches_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (queue, _clip, mut rss) = MediaCacheQueue::new_with_channels_for_test(8, 8);
+        let svc = RssService::new_allow_loopback_for_test(db.clone(), queue, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let imgs = (0..34)
+            .map(|n| format!(
+                "<img src='https://bad.invalid./{n}'><img src='https://cdn.site/{n}'><img src='https://cdn.site/{n}'>"
+            ))
+            .collect::<String>();
+        let xml = format!(
+            r#"<rss version="2.0"><channel><title>Examples</title><link>http://{addr}</link>
+            <item><guid>summary</guid><title>Budget</title><link>http://{addr}/story</link>
+            <description><![CDATA[<p>Intro</p>{imgs}]]></description></item></channel></rss>"#
+        );
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route("/feed", axum::routing::get(move || async move { xml })),
+            )
+            .await
+            .unwrap();
+        });
+        let feed = svc
+            .add_feed(AddFeedInput {
+                url: format!("http://{addr}/feed"),
+                folder: None,
+                fetch_interval_min: None,
+                fetch_full_text: Some(false),
+            })
+            .await
+            .unwrap()
+            .feed;
+        let expected = (0..30)
+            .map(|n| format!("https://cdn.site/{n}"))
+            .collect::<Vec<_>>();
+        assert_eq!(rss.try_recv().unwrap().job.urls, expected);
+        let pending = db
+            .list_pending_media_for_backfill(Some(feed.id), true, i64::MAX, 50)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending
+                .into_iter()
+                .map(|p| p.original_url)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn large_fulltext_html_with_inline_base64_images_caches_raster_and_strips_svg() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (mq, mut clip_rx, _rss_rx) = MediaCacheQueue::new_with_channels_for_test(8, 8);
+        let svc = RssService::new_allow_loopback_for_test(db.clone(), mq, None);
+
+        // Build a valid PNG image (~200 bytes) + pad an oversized SVG data URI (> 4.2 MiB total HTML
+        // if unstripped) so raw HTML exceeds MAX_FULLTEXT_HTML_BYTES (4 MiB) before preprocessing!
+        let mut png_cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(24, 16))
+            .write_to(&mut png_cursor, image::ImageFormat::Png)
+            .unwrap();
+        let png_b64 = simple_base64_encode(&png_cursor.into_inner());
+        let huge_svg_b64 = "A".repeat(4_500_000);
+        let style_png_b64 = "B".repeat(200_000);
+        let body_prose = "这是一篇包含内联图片与超大内嵌资源的技术长文，用于验证全文预处理先提取并去重内联光栅图、剥离超大 SVG 与样式内嵌数据，最后将正文配图原子写入本地媒体库。".repeat(8);
+
+        let full_html = format!(
+            r#"<!doctype html><html><head><style>.bg{{background:url(data:image/png;base64,{style_png_b64})}}</style></head><body>
+            <article>
+              <h1>Inline Image Full Text Test</h1>
+              <p>{body_prose}</p>
+              <p><img alt="Chart 1" src="data:image/png;base64,{png_b64}" /></p>
+              <p><img alt="Chart 1 Duplicate" src="data:image/png;base64,{png_b64}" /></p>
+              <p><img alt="Unsafe SVG" src="data:image/svg+xml;base64,{huge_svg_b64}" /></p>
+              <p><img alt="Bad Base64" src="data:image/png;base64,!!!not-valid-base64!!!" /></p>
+              <ul><li><pre><code class="language-md">![示例](https://cdn.site/example.png)</code></pre></li></ul>
+              <p>示例正文 ![fake](https://cdn.site/prose.png)</p>
+              <p>![demo](https://cdn.site/x.png)</p>
+              <table><tr>{}<td><img src="https://cdn.site/x.png"></td></tr></table>
+              <p>![](&lt;https://broken.example/a<img alt="Remote Pic" src="https://cdn.site/real.png" /></p>
+            </article></body></html>"#,
+            "<td>ok</td>".repeat(64)
+        );
+        assert!(
+            full_html.len() > MAX_FULLTEXT_HTML_BYTES,
+            "Fixture must exceed 4 MiB before preprocessing"
+        );
+
+        let html_for_srv = full_html.clone();
+        let app = axum::Router::new().route(
+            "/inline-post",
+            axum::routing::get(move || {
+                let h = html_for_srv.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("content-type", "text/html; charset=utf-8")],
+                        h,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let feed = db
+            .create_feed(NewFeedRecord {
+                id: None,
+                url: format!("http://{addr}/feed.xml"),
+                canonical_feed_url: format!("http://{addr}/feed.xml"),
+                title: "Inline Feed".into(),
+                site_url: Some(format!("http://{addr}")),
+                description: String::new(),
+                folder: String::new(),
+                fetch_interval_min: 30,
+                fetch_full_text: true,
+            })
+            .await
+            .unwrap()
+            .0;
+
+        let RssUpsertOutcome::Inserted { article_id, .. } = db
+            .upsert_rss_item(
+                RssIngestArticle {
+                    feed_id: feed.id.clone(),
+                    guid: "inline-1".into(),
+                    original_url: format!("http://{addr}/inline-post"),
+                    canonical_url: format!("http://{addr}/inline-post"),
+                    title: "Inline Image Full Text Test".into(),
+                    author: None,
+                    site_name: Some("Inline Feed".into()),
+                    published_at: None,
+                    clipped_at: Utc::now().timestamp_millis(),
+                    excerpt: "短摘要".into(),
+                    content_markdown: "短摘要".into(),
+                    content_html: String::new(),
+                    pending_image_urls: Vec::new(),
+                    referrer_url: None,
+                    initial_pending_retry_at: 0,
+                },
+                false,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected insert");
+        };
+
+        let res = svc
+            .fetch_article_full_text(article_id.clone(), 1)
+            .await
+            .unwrap();
+        assert!(res.upgraded, "Large inline-image HTML must upgrade cleanly");
+        assert_eq!(res.article.content_revision, 2);
+        assert!(res.article.content_markdown.contains("原子写入本地媒体库"));
+        assert!(
+            res.article
+                .content_markdown
+                .contains(&format!("https://{KUU_INLINE_MEDIA_HOST}/sha256/")),
+            "Surviving inline PNG must be rewritten to content-addressed kuu-inline URL"
+        );
+        assert!(
+            !res.article.content_markdown.contains("not-valid-base64"),
+            "Invalid inline base64 image must be stripped cleanly"
+        );
+        for (url, asset) in &res.article.media_map {
+            assert_eq!(
+                url,
+                &format!("https://{KUU_INLINE_MEDIA_HOST}/sha256/{}", asset.sha256)
+            );
+        }
+
+        // Deduplicated inline PNG must be atomically attached to article.media_map immediately!
+        assert_eq!(
+            res.article.media_map.len(),
+            1,
+            "Duplicate inline PNGs must deduplicate to 1 cached media_map entry"
+        );
+        let (orig_url, media_ref) = res.article.media_map.iter().next().unwrap();
+        assert_eq!(
+            res.article
+                .content_markdown
+                .matches(orig_url.as_str())
+                .count(),
+            2
+        );
+        assert_eq!(
+            res.article
+                .content_markdown
+                .matches(KUU_INLINE_MEDIA_HOST)
+                .count(),
+            2
+        );
+        assert!(orig_url.starts_with(&format!("https://{KUU_INLINE_MEDIA_HOST}/sha256/")));
+        assert!(media_ref
+            .preview_url
+            .starts_with("kuu-media://localhost/preview/"));
+
+        // Only the real remote image should be queued; kuu-inline.invalid must NEVER be queued!
+        assert_eq!(res.media_queued_count, 1);
+        let job = clip_rx.try_recv().unwrap().job.clone();
+        let pending = db
+            .list_pending_media_for_backfill(Some(feed.id), true, i64::MAX, 30)
+            .await
+            .unwrap();
+        assert_eq!(job.urls, vec!["https://cdn.site/real.png"]);
+        assert_eq!(
+            job.urls,
+            pending
+                .into_iter()
+                .map(|item| item.original_url)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            res.article.summary.lead_image_hash.as_deref(),
+            orig_url.rsplit('/').next()
+        );
+    }
+
+    fn png_fixture(w: u32, h: u32) -> String {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(w, h))
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .unwrap();
+        simple_base64_encode(&cursor.into_inner())
+    }
+
+    #[test]
+    fn image_preprocessor_preserves_html_context_and_srcset_descriptors() {
+        let data = "data:image/png;base64,QUJD";
+        let remote = format!("https://cdn.site/a?q={data}");
+        let mut untouched = format!(
+            r#"<!-- <script> --><p>"{data}"</p><img alt="{data}" src="{remote}"><div src="{data}">"#
+        );
+        for tag in [
+            "pre", "code", "script", "style", "title", "textarea", "noscript",
+        ] {
+            untouched.push_str(&format!(r#"<{tag}><img src="{data}"></{tag}>"#));
+        }
+        let html = format!(
+            r#"{untouched}<SOURCE srcset="{data} 1x, {remote} 2x"><img data-srcset="a.jpg 400w, {data} 800w" data-original='{data}' src={data}>"#
+        );
+        let result = preprocess_fulltext_html_inline_data_uris(&html).unwrap();
+        assert_eq!(result.inline_payloads.len(), 1);
+        let token = result.inline_payloads.keys().next().unwrap();
+        assert_eq!(
+            result.html,
+            format!(
+                r#"{untouched}<SOURCE srcset="{token} 1x, {remote} 2x"><img data-srcset="a.jpg 400w, {token} 800w" data-original='{token}' src={token}>"#
+            )
+        );
+    }
+
+    #[test]
+    fn rejected_srcset_image_does_not_leave_descriptor_as_a_url() {
+        let html = r#"<img srcset="data:image/svg+xml;base64,AAAA 2x, https://cdn.site/a.jpg 1x">"#;
+        let result = preprocess_fulltext_html_inline_data_uris(html).unwrap();
+        assert_eq!(result.html, r#"<img srcset=" https://cdn.site/a.jpg 1x">"#);
+        assert!(result.inline_payloads.is_empty());
+    }
+
+    #[test]
+    fn exact_five_mib_base64_with_padding_is_accepted() {
+        let mut png = decode_base64_bounded(&png_fixture(4, 4), MAX_IMAGE_BYTES).unwrap();
+        png.resize(MAX_IMAGE_BYTES, 0);
+        let encoded = simple_base64_encode(&png);
+        assert!(encoded.ends_with('='));
+        let result = preprocess_fulltext_html_inline_data_uris(&format!(
+            r#"<img src="data:image/png;base64,{encoded}">"#
+        ))
+        .unwrap();
+        let raw = decode_base64_bounded(
+            result.inline_payloads.values().next().unwrap(),
+            MAX_IMAGE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(raw.len(), 5_242_880);
+        assert!(prepare_inline_image(&raw, &mut InlineBudget::default()).is_ok());
+        assert!(decode_base64_bounded(&encoded, MAX_IMAGE_BYTES - 1).is_err());
+        assert_eq!(decode_base64_bounded("AQ==", 1).unwrap(), [1]);
+    }
+
+    #[test]
+    fn markdown_stress_removes_all_failures_but_skips_code_and_text() {
+        let prefix = "https://kuu-inline.invalid/nonce/";
+        let mut payloads = HashMap::new();
+        let mut slots = ImageSlots::fresh();
+        let prose = "![".repeat(100_000) + &"![alt](".repeat(100_000);
+        let mut input = prose.clone();
+        for i in 0..64 {
+            let token = format!("{prefix}{i}");
+            input += &slots.insert("alt", token.clone());
+            payloads.insert(token, "!!!".into());
+        }
+        let protected =
+            "\n`![alt](https://cdn.site/f.png)`\n~~~md\n![alt](https://cdn.site/f.png)\n~~~";
+        input += protected;
+        let result = expand_image_slots(
+            &input,
+            &slots,
+            prefix,
+            &payloads,
+            &mut InlineBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(result.markdown, prose + protected);
+        assert!(result.candidates.ordered_urls.is_empty());
+    }
+
+    #[test]
+    fn truncated_nonce_utf8_and_rust_image_tokens_are_atomic() {
+        let mut slots = ImageSlots::fresh();
+        let marker = slots.insert("图", "https://cdn.site/a".into());
+        let raw = format!("正文 {marker}图");
+        for n in 1..marker.len() {
+            assert_eq!(slots.bounded(&raw, "正文 ".len() + n), "正文 ");
+        }
+        for end in [slots.prefix.clone(), format!("{}图", slots.prefix)] {
+            assert!(expand_image_slots(
+                &end,
+                &slots,
+                "inline",
+                &HashMap::new(),
+                &mut InlineBudget::default()
+            )
+            .is_err());
+        }
+        let url = "https://cdn.site/图.jpg";
+        let token = format_md_image("图", url);
+        let mut conv = MarkdownConverter::new(None, false, token.len() - 1);
+        conv.push_image("图", url.into());
+        assert!(conv.out.is_empty() && conv.image_urls.is_empty());
+        conv.max_output_bytes += 1;
+        conv.push_image("图", url.into());
+        assert_eq!(conv.out, token);
+    }
+
+    #[test]
+    fn image_work_budget_charges_attempts_pixels_and_output_after_raw_dedup() {
+        let a = png_fixture(8, 8);
+        let b = png_fixture(9, 8);
+        let spaced = format!("{} \n{}", &a[..8], &a[8..]);
+        let prefix = "https://kuu-inline.invalid/test/";
+        let payloads = HashMap::from([
+            (format!("{prefix}1"), a),
+            (format!("{prefix}2"), spaced),
+            (format!("{prefix}3"), b),
+        ]);
+        let mut slots = ImageSlots::fresh();
+        let md = (1..=3)
+            .map(|id| slots.insert("", format!("{prefix}{id}")))
+            .collect::<String>();
+        let run = |budget: &mut InlineBudget| {
+            expand_image_slots(&md, &slots, prefix, &payloads, budget).unwrap()
+        };
+        let mut budget = InlineBudget {
+            pixels: 64,
+            ..Default::default()
+        };
+        let result = run(&mut budget);
+        assert_eq!(result.candidates.inline.len(), 1);
+        assert_eq!(result.markdown.matches("/sha256/").count(), 2);
+        assert_eq!(budget.attempts, MAX_IMAGES_PER_ARTICLE - 2);
+        assert_eq!(budget.pixels, 0);
+        let mut budget = InlineBudget {
+            attempts: 1,
+            ..Default::default()
+        };
+        assert_eq!(run(&mut budget).markdown.matches("/sha256/").count(), 2);
+        assert_eq!(budget.attempts, 0);
+        let mut budget = InlineBudget {
+            output_bytes: 1,
+            ..Default::default()
+        };
+        assert!(run(&mut budget).markdown.is_empty());
+    }
+
+    #[test]
+    fn repeated_inline_at_markdown_limit_never_grows_or_leaves_mappings() {
+        let html = preprocess_fulltext_html_inline_data_uris(&format!(
+            "<img src='data:image/png;base64,{}'>",
+            png_fixture(16, 16)
+        ))
+        .unwrap();
+        let token = html.inline_payloads.keys().next().unwrap();
+        let mut slots = ImageSlots::fresh();
+        let images = (0..200)
+            .map(|_| slots.insert("test", token.clone()))
+            .collect::<String>();
+        let md =
+            "a".repeat(MAX_MARKDOWN_BYTES - format_md_image("test", token).len() * 200) + &images;
+        let run = |text: &str| {
+            expand_image_slots(
+                text,
+                &slots,
+                &html.inline_prefix,
+                &html.inline_payloads,
+                &mut InlineBudget::default(),
+            )
+        };
+        let result = run(&md).unwrap();
+        assert_eq!(result.markdown.len(), MAX_MARKDOWN_BYTES);
+        assert_eq!(result.candidates.inline.len(), 1);
+        assert_eq!(result.markdown.matches("/sha256/").count(), 200);
+        let overflow = run(&(md + "图")).unwrap();
+        assert_eq!(overflow.markdown.matches("/sha256/").count(), 199);
+        assert!(overflow.markdown.ends_with("图") && overflow.markdown.len() <= MAX_MARKDOWN_BYTES);
+        assert!(!overflow.markdown.contains(&slots.prefix));
+    }
+
+    #[test]
+    fn document_order_caps_mixed_candidates_and_preserves_cover() {
+        let html = preprocess_fulltext_html_inline_data_uris(&format!(
+            "<img src='data:image/png;base64,{}'>",
+            png_fixture(16, 16)
+        ))
+        .unwrap();
+        let mut slots = ImageSlots::fresh();
+        let inline = slots.insert("x", html.inline_payloads.keys().next().unwrap().clone());
+        let invalid = slots.insert("", "https://bad.invalid./x".into());
+        let mut remote = |i| slots.insert("", format!("https://cdn.site/{i}(1).jpg"));
+        let first = remote(0);
+        let second = remote(0);
+        let rest = (1..35).map(remote).collect::<String>();
+        let run = |md: String| {
+            expand_image_slots(
+                &md,
+                &slots,
+                &html.inline_prefix,
+                &html.inline_payloads,
+                &mut InlineBudget::default(),
+            )
+            .unwrap()
+        };
+        let result = run(format!("{invalid}{first}{second}{inline}{rest}"));
+        assert_eq!(result.candidates.remote_urls.len(), 29);
+        assert_eq!(
+            result.candidates.remote_urls[28],
+            "https://cdn.site/28(1).jpg"
+        );
+        assert_eq!(result.candidates.inline.len(), 1);
+        assert_eq!(
+            result.candidates.ordered_urls[0],
+            "https://cdn.site/0(1).jpg"
+        );
+        let result = run(format!("{rest}{inline}"));
+        assert_eq!(result.candidates.remote_urls.len(), 30);
+        assert!(result.candidates.inline.is_empty());
+        assert!(!result.markdown.contains(&html.inline_prefix));
+        assert!(is_kuu_inline_url(
+            &run(format!("{inline}{rest}")).candidates.ordered_urls[0]
+        ));
+    }
+
+    #[test]
+    fn discovery_accepts_five_mib_but_never_inherits_fulltext_limits() {
+        let link = r#"<link rel="alternate" type="application/rss+xml" href="/feed.xml">"#;
+        let mut html = format!(
+            "{link}<!--{}-->",
+            "x".repeat(MAX_HTTP_BODY_BYTES - link.len() - 7)
+        );
+        let decoded = decode_html_bytes(html.as_bytes(), None, MAX_HTTP_BODY_BYTES).unwrap();
+        assert_eq!(decoded.len(), MAX_HTTP_BODY_BYTES);
+        assert_eq!(
+            discover_feed_links_from_html(&decoded, "https://blog.site").unwrap(),
+            vec!["https://blog.site/feed.xml"]
+        );
+        html.push('x');
+        assert!(discover_feed_links_from_html(&html, "https://blog.site").is_err());
+        assert!(decode_html_bytes(html.as_bytes(), None, MAX_HTTP_BODY_BYTES).is_err());
+    }
+
+    #[tokio::test]
+    async fn manual_and_auto_enforce_raw_and_post_strip_limits() {
+        let raw = MAX_FULLTEXT_RAW_HTML_BYTES;
+        let clean = MAX_FULLTEXT_HTML_BYTES;
+        let discovery = MAX_HTTP_BODY_BYTES;
+        assert!(decode_html_bytes(&vec![b'a'; raw + 1], None, raw).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let (queue, _clip, _rss) = MediaCacheQueue::new_with_channels_for_test(4, 4);
+        let svc = RssService::new_allow_loopback_for_test(db.clone(), queue, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        async fn page(
+            axum::extract::Path((size, post, _)): axum::extract::Path<(usize, usize, String)>,
+        ) -> String {
+            let prose =
+                "A substantially richer article about image decoding and independent limits. "
+                    .repeat(8);
+            let body = format!("<article><p>{prose}</p><img src=''></article><!---->");
+            let padded = body.replace(
+                "<!---->",
+                &format!("<!--{}-->", "x".repeat(post - body.len())),
+            );
+            let header = "data:image/svg+xml;base64,";
+            let payload = "A".repeat(size - post - header.len());
+            padded.replace("src=''", &format!("src='{header}{payload}'"))
+        }
+        let app = axum::Router::new().route("/{size}/{post}/{kind}", axum::routing::get(page));
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let feed = db
+            .create_feed(NewFeedRecord {
+                id: None,
+                url: format!("http://{addr}/rss"),
+                canonical_feed_url: format!("http://{addr}/rss"),
+                title: "Limits".into(),
+                site_url: None,
+                description: String::new(),
+                folder: String::new(),
+                fetch_interval_min: 30,
+                fetch_full_text: true,
+            })
+            .await
+            .unwrap()
+            .0;
+        for (size, post, allowed) in [
+            (discovery + 1, 1024, true),
+            (raw, clean, true),
+            (raw + 1, 1024, false),
+            (raw, clean + 1, false),
+        ] {
+            for auto in [true, false] {
+                let url = format!("http://{addr}/{size}/{post}/{auto}");
+                let RssUpsertOutcome::Inserted { article_id, .. } = db
+                    .upsert_rss_item(
+                        RssIngestArticle {
+                            feed_id: feed.id.clone(),
+                            guid: url.clone(),
+                            original_url: url.clone(),
+                            canonical_url: url.clone(),
+                            title: "limits".into(),
+                            author: None,
+                            site_name: None,
+                            published_at: None,
+                            clipped_at: 0,
+                            excerpt: "stub".into(),
+                            content_markdown: "stub".into(),
+                            content_html: String::new(),
+                            pending_image_urls: vec![],
+                            referrer_url: None,
+                            initial_pending_retry_at: 0,
+                        },
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("insert")
+                };
+                if auto {
+                    let res = svc
+                        .fetch_article_full_text_auto_resolve(feed.id.clone(), article_id, 1)
+                        .await;
+                    if allowed {
+                        assert!(matches!(res, Ok(Some((2, _)))), "{res:?}");
+                    } else {
+                        assert!(matches!(res, Err(AutoFullTextError::Fallbackable(_))));
+                    }
+                } else {
+                    let res = svc.fetch_article_full_text(article_id, 1).await;
+                    if allowed {
+                        assert!(res.unwrap().upgraded);
+                    } else {
+                        assert!(res.is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn summary_detection_requires_evidence_over_length_or_natural_ellipsis() {
+        let make_entry = |md: &str, has_content_body: bool| ParsedEntryItem {
+            guid: "g".into(),
+            original_url: "https://example.com/p".into(),
+            canonical_url: "https://example.com/p".into(),
+            title: "T".into(),
+            author: None,
+            site_name: None,
+            published_at: None,
+            clipped_at: 0,
+            excerpt: String::new(),
+            content_markdown: md.into(),
+            content_html: String::new(),
+            image_urls: Vec::new(),
+            has_content_body,
+        };
+
+        // 1. CaiCai-style: 60% empty `<content:encoded>`, 40% short `<content:encoded>` (~200 chars)
+        let mut caicai = Vec::new();
+        for i in 0..10 {
+            let text =
+                "Short product blog summary paragraph describing design judgment. ".repeat(3);
+            caicai.push(make_entry(&text, i >= 6));
+        }
+        assert!(!looks_like_summary_only_feed(&caicai));
+
+        // A medium-length Atom summary without explicit truncation is inconclusive.
+        let bojie_intro = "这是一段大约七百字左右的文章引言，介绍大模型推理与系统设计的背景问题，随后在原文页展开详细实验与数据。".repeat(15);
+        let bojie: Vec<_> = (0..10).map(|_| make_entry(&bojie_intro, false)).collect();
+        assert!(!looks_like_summary_only_feed(&bojie));
+
+        // 3. Simon Willison-style linkblog: `<summary>`-only, median ~950 chars, long tail > 3000 chars
+        let mut simon = Vec::new();
+        for i in 0..10 {
+            let text = if i >= 8 {
+                "Long technical deep dive essay on SQLite and LLMs. ".repeat(80)
+            } else {
+                "Detailed link commentary with code snippet and analysis. ".repeat(18)
+            };
+            simon.push(make_entry(&text, false));
+        }
+        assert!(!looks_like_summary_only_feed(&simon));
+
+        // 4. Microblog with explicit `<content:encoded>` on 100% of items stays false
+        let micro: Vec<_> = (0..10)
+            .map(|_| make_entry("Just a short complete note without truncation.", true))
+            .collect();
+        assert!(!looks_like_summary_only_feed(&micro));
+        for body in [false, true] {
+            for text in [
+                "I wonder…",
+                "I should read more.",
+                "明天我会继续阅读。",
+                "读者可以查看原文",
+                "这篇文章值得阅读全文。",
+                "I love to continue reading.",
+                "A thread more",
+                "I will read the rest.",
+                "Well...",
+                "A short complete post.",
+                "[A link](https://blog.site/) commentary.",
+            ] {
+                assert!(!looks_like_summary_only_feed(&vec![
+                    make_entry(text, body);
+                    8
+                ]));
+            }
+            for text in [
+                "Intro… READ MORE",
+                "Intro\nContinue reading",
+                "Intro [Read more](https://blog.site/full)",
+                "开头…阅读更多",
+                "正文\n阅读全文",
+                "正文 [阅读全文](https://blog.site/full)",
+                "Short [...]",
+            ] {
+                assert!(
+                    looks_like_summary_only_feed(&vec![make_entry(text, body); 6]),
+                    "{text}"
+                );
+            }
+        }
+        let mut mixed = vec![make_entry("Intro… READ MORE", true); 4];
+        mixed[0] = make_entry("Done.", true);
+        assert!(looks_like_summary_only_feed(&mixed));
+        mixed[1] = make_entry("Done.", true);
+        assert!(!looks_like_summary_only_feed(&mixed));
+        assert!(!looks_like_summary_only_feed(&[make_entry(
+            "Read more",
+            false
+        )]));
+        assert!(!looks_like_summary_only_feed(&vec![
+            make_entry("T", false);
+            2
+        ]));
+        assert!(looks_like_summary_only_feed(&vec![
+            make_entry("T", false);
+            8
+        ]));
     }
 }

@@ -1,9 +1,9 @@
 import { extractFullTextFromHtml } from "./nodeExtract.js";
-import { utf8ByteLength } from "./srcset.js";
+import { MAX_MARKDOWN_BYTES, utf8ByteLength } from "./srcset.js";
 
-const MAX_INPUT_HTML_BYTES = 2 * 1024 * 1024;
-// 6 MiB accommodates worst-case JSON escaping of a 2 MiB HTML payload while remaining bounded (P2-8).
-const MAX_INPUT_LINE_BYTES = 6 * 1024 * 1024;
+const MAX_INPUT_HTML_BYTES = 4 * 1024 * 1024;
+// 12 MiB accommodates JSON escaping of a 4 MiB HTML payload while remaining strictly bounded.
+const MAX_INPUT_LINE_BYTES = 12 * 1024 * 1024;
 const MAX_RESPONSE_LINE_BYTES = 3 * 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 40_000;
 
@@ -102,6 +102,7 @@ interface WorkerRequest {
   id: number;
   url: string;
   html: string;
+  slotPrefix: string;
 }
 
 interface WorkerResponse {
@@ -109,6 +110,7 @@ interface WorkerResponse {
   ok: boolean;
   markdown: string;
   imageUrls: string[];
+  slots?: import("./markdown.js").ImageSlot[];
   error?: string;
 }
 
@@ -147,7 +149,12 @@ function handleLine(line: string) {
   }
 
   const id = typeof req.id === "number" && Number.isSafeInteger(req.id) ? req.id : -1;
-  if (typeof req.url !== "string" || typeof req.html !== "string") {
+  if (
+    typeof req.url !== "string" ||
+    typeof req.html !== "string" ||
+    typeof req.slotPrefix !== "string" ||
+    !/^KUU[0-9a-f]{32}X$/.test(req.slotPrefix)
+  ) {
     sendResponse({
       id,
       ok: false,
@@ -170,7 +177,11 @@ function handleLine(line: string) {
   }
 
   try {
-    const extracted = extractFullTextFromHtml(req.html, req.url);
+    const extracted = extractFullTextFromHtml(req.html, req.url, {
+      rssFullText: true,
+      slotPrefix: req.slotPrefix,
+      allowMetadataCover: false,
+    });
     if (!extracted.ok) {
       sendResponse({
         id,
@@ -181,11 +192,17 @@ function handleLine(line: string) {
       });
       return;
     }
+    // Reject oversized output intact so Rust can fall back without splitting image tokens.
+    if (utf8ByteLength(extracted.markdown) > MAX_MARKDOWN_BYTES) {
+      sendResponse({ id, ok: false, markdown: "", imageUrls: [], error: "markdown_too_large" });
+      return;
+    }
     sendResponse({
       id,
       ok: true,
       markdown: extracted.markdown,
       imageUrls: extracted.imageUrls,
+      slots: extracted.slots,
     });
   } catch (err) {
     sendResponse({

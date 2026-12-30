@@ -3,7 +3,7 @@ import {
   assessExtractedQuality,
   runGuardedDefuddle,
 } from "./defuddleAdapter.js";
-import { htmlToMarkdownWithImages } from "./markdown.js";
+import { htmlToMarkdownWithImages, type ImageSlot } from "./markdown.js";
 import { preprocessDocument } from "./preprocessors.js";
 import {
   formatMarkdownImage,
@@ -18,6 +18,7 @@ export interface NodeFullTextResult {
   ok: boolean;
   markdown: string;
   imageUrls: string[];
+  slots?: ImageSlot[];
   reason?: string;
 }
 
@@ -28,7 +29,8 @@ export interface NodeFullTextResult {
  */
 export function extractFullTextFromHtml(
   rawHtml: string,
-  pageUrl: string
+  pageUrl: string,
+  options: { allowMetadataCover?: boolean; rssFullText?: boolean; slotPrefix?: string } = {}
 ): NodeFullTextResult {
   if (!rawHtml || !rawHtml.trim()) {
     return { ok: false, markdown: "", imageUrls: [], reason: "empty_html" };
@@ -65,6 +67,11 @@ export function extractFullTextFromHtml(
 
   // Pass original `pageUrl` for site hostname detection AND pre-resolved `effectiveBaseUrl`
   // so relative `<base href>` is never applied twice (P1-4).
+  // Defuddle can unwrap layout tables. Apply the standalone exclusion
+  // before it loses the original ancestry of a cell image.
+  if (!options.rssFullText) {
+    doc.querySelectorAll("table img").forEach((image) => image.remove());
+  }
   preprocessDocument(doc, pageUrl, effectiveBaseUrl);
 
   // Pass original `pageUrl` to Defuddle so its own `<base href>` handling also resolves once.
@@ -97,6 +104,8 @@ export function extractFullTextFromHtml(
   const converted = htmlToMarkdownWithImages(contentRoot, {
     baseUrl: effectiveBaseUrl,
     maxImages: MAX_RSS_IMAGES_PER_ARTICLE,
+    rssFullText: options.rssFullText ?? false,
+    slotPrefix: options.slotPrefix,
     maxMarkdownBytes: MAX_MARKDOWN_BYTES,
   });
 
@@ -116,14 +125,14 @@ export function extractFullTextFromHtml(
   }
 
   let markdown = converted.markdown;
-  const imageUrls = converted.imageUrls.slice(0, MAX_RSS_IMAGES_PER_ARTICLE);
+  const imageUrls = converted.imageUrls;
 
-  // Desktop RSS cover semantics: ONLY insert cover when body has ZERO images,
-  // and put that exact URL in both Markdown and imageUrls[0].
-  if (imageUrls.length === 0) {
+  // Preserve the standalone API's optional metadata cover. The RSS worker
+  // accepts only images emitted from the extracted article body.
+  if (!options.rssFullText && options.allowMetadataCover !== false && imageUrls.length === 0) {
     const coverCandidate = guarded.parsed.image?.trim() || ogImageRaw;
     const resolvedCover = resolveSafeHttpUrl(coverCandidate, effectiveBaseUrl);
-    if (resolvedCover) {
+    if (resolvedCover && !/(^|\.)invalid$/.test(new URL(resolvedCover).hostname.replace(/\.+$/, ""))) {
       const prefix = formatMarkdownImage("", resolvedCover);
       markdown = markdown
         ? truncateUtf8Bytes(`${prefix}\n\n${markdown}`, MAX_MARKDOWN_BYTES)
@@ -136,5 +145,6 @@ export function extractFullTextFromHtml(
     ok: true,
     markdown,
     imageUrls,
+    ...(converted.slots ? { slots: converted.slots } : {}),
   };
 }
