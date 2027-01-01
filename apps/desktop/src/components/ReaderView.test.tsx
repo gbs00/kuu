@@ -19,6 +19,7 @@ class MockResizeObserver {
 
 function makeArticle(id = "art-1", overrides: Partial<ArticleDetail> = {}): ArticleDetail {
   return {
+    trashGeneration: "0",
     id,
     canonicalUrl: `https://kuu.local/${id}`,
     originalUrl: `https://kuu.local/${id}`,
@@ -53,6 +54,7 @@ function makeArticle(id = "art-1", overrides: Partial<ArticleDetail> = {}): Arti
 
 function makeHighlight(overrides: Partial<HighlightItem>): HighlightItem {
   return {
+    trashGeneration: "0",
     id: "hl-1",
     articleDisplayTitle: "测试文章",
     articleId: "art-1",

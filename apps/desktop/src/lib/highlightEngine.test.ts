@@ -13,6 +13,7 @@ import { renderArticleMarkdown } from "./markdownRenderer.js";
 
 function makeHighlight(overrides: Partial<HighlightItem>): HighlightItem {
   return {
+    trashGeneration: "0",
     id: "h1",
     articleDisplayTitle: "测试文章",
     articleId: "a1",

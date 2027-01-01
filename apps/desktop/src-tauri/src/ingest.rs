@@ -1,10 +1,6 @@
 use crate::db::Database;
-use crate::media::{
-    EnqueueResult, ImageJob, MediaCacheQueue, MediaJobKind,
-};
-use crate::models::{
-    ArticleEventPayload, ClipPayload, IngestServerStatus, EVENT_ARTICLE_CLIPPED,
-};
+use crate::media::{EnqueueResult, ImageJob, MediaCacheQueue, MediaJobKind};
+use crate::models::{ClipPayload, IngestServerStatus, EVENT_ARTICLE_CLIPPED};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -360,13 +356,14 @@ async fn handle_clip(
 
     let article_id = clip_res.article.summary.id.clone();
 
-    // A duplicate only merges missing metadata. Do not hijack the reader.
-    if let Some(handle) = state.app_handle.as_ref().filter(|_| !clip_res.deduplicated) {
+    if let Some(handle) = &state.app_handle {
         let _ = handle.emit(
-            EVENT_ARTICLE_CLIPPED,
-            ArticleEventPayload {
-                article_id: article_id.clone(),
+            if clip_res.deduplicated {
+                crate::models::EVENT_ARTICLE_METADATA_UPDATED
+            } else {
+                EVENT_ARTICLE_CLIPPED
             },
+            clip_res.article.summary.metadata_event(),
         );
     }
 
@@ -374,6 +371,7 @@ async fn handle_clip(
     let mut media_queue_full = false;
     if !clip_res.queue_urls.is_empty() {
         match state.media_queue.enqueue_clip(ImageJob {
+            expected_trash_generation: clip_res.article.summary.trash_generation,
             article_id: article_id.clone(),
             expected_content_revision: clip_res.article.summary.content_revision,
             urls: clip_res.queue_urls.clone(),
@@ -393,7 +391,7 @@ async fn handle_clip(
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "articleId": clip_res.article.summary.id,
+        "articleId": clip_res.article.summary.id,"trashGeneration":clip_res.article.summary.trash_generation.to_string(),
         "deduplicated": clip_res.deduplicated,
         "preservedUserEdits": clip_res.preserved_user_edits,
         "mediaQueueFull": media_queue_full,
@@ -445,7 +443,7 @@ pub async fn start_ingest_server(
 mod tests {
     use super::*;
     use crate::models::{
-        ArticleContentUpdatedPayload, FeedRefreshedPayload, RssStats,
+        ArticleContentUpdatedPayload, ArticleEventPayload, FeedRefreshedPayload, RssStats,
         EVENT_ARTICLE_CONTENT_UPDATED, EVENT_ARTICLE_MEDIA_READY, EVENT_FEED_REFRESHED,
     };
 
@@ -454,7 +452,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         let media_queue = MediaCacheQueue::new(db.clone(), None);
-        let (status, token) = start_ingest_server(db, media_queue, dir.path(), 0, None)
+        let (status, token) = start_ingest_server(db.clone(), media_queue, dir.path(), 0, None)
             .await
             .unwrap();
         let client = reqwest::Client::new();
@@ -544,6 +542,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(check["exists"], true);
+        let id = first["articleId"].as_str().unwrap().to_owned();
+        let preview = db.delete_preview(id.clone(), 0).await.unwrap();
+        let old = db.delete_article(preview).await.unwrap();
+        let url = "https://example.com/zen";
+        for (route, body) in [
+            ("check-url", serde_json::json!({"url":url})),
+            (
+                "clip",
+                serde_json::json!({"url":url,"title":"新文","contentMarkdown":"另一份正文","trashGeneration":"99","trashedAt":1,"isStress":true}),
+            ),
+        ] {
+            let reply: serde_json::Value = client
+                .post(format!("{}/api/{route}", status.bind_addr))
+                .header("X-Kuu-Token", token.as_str())
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if route == "check-url" {
+                assert_eq!(reply["exists"], false)
+            } else {
+                assert_eq!(reply["deduplicated"], false);
+                assert_ne!(reply["articleId"], id);
+                assert_eq!(reply["trashGeneration"], "0");
+                assert!(db
+                    .get_article(reply["articleId"].as_str().unwrap().into())
+                    .await
+                    .unwrap()
+                    .is_some());
+            }
+        }
+        assert_eq!(db.trash_page(None, None).await.unwrap(), [old]);
     }
 
     #[test]
@@ -557,19 +590,24 @@ mod tests {
         assert_eq!(EVENT_FEED_REFRESHED, "kuu://feed-refreshed");
 
         let payload = serde_json::to_value(ArticleEventPayload {
+            trash_generation: 0,
             article_id: "art-123".to_string(),
         })
         .unwrap();
-        assert_eq!(payload, serde_json::json!({ "articleId": "art-123" }));
+        assert_eq!(
+            payload,
+            serde_json::json!({ "articleId": "art-123","trashGeneration":"0" })
+        );
 
         let content_updated = serde_json::to_value(ArticleContentUpdatedPayload {
+            trash_generation: 0,
             article_id: "art-123".to_string(),
             content_revision: 2,
         })
         .unwrap();
         assert_eq!(
             content_updated,
-            serde_json::json!({ "articleId": "art-123", "contentRevision": 2 })
+            serde_json::json!({ "articleId": "art-123","trashGeneration":"0", "contentRevision": 2 })
         );
 
         let stats = serde_json::to_value(RssStats {

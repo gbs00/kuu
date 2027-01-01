@@ -299,28 +299,31 @@ impl RssService {
         }
     }
 
-    fn is_auto_fulltext_attempted(&self, feed_id: &str, article_id: &str) -> bool {
+    fn is_auto_fulltext_attempted(&self, feed_id: &str, article_id: &str, generation: i64) -> bool {
         self.attempted_auto_fulltext
             .lock()
             .ok()
-            .and_then(|map| map.get(feed_id).map(|set| set.contains(article_id)))
+            .and_then(|map| {
+                map.get(feed_id)
+                    .map(|set| set.contains(&format!("{generation}:{article_id}")))
+            })
             .unwrap_or(false)
     }
 
-    fn mark_auto_fulltext_attempted(&self, feed_id: &str, article_id: &str) {
+    fn mark_auto_fulltext_attempted(&self, feed_id: &str, article_id: &str, generation: i64) {
         if let Ok(mut map) = self.attempted_auto_fulltext.lock() {
             let set = map.entry(feed_id.to_string()).or_default();
             if set.len() >= 2000 {
                 set.clear();
             }
-            set.insert(article_id.to_string());
+            set.insert(format!("{generation}:{article_id}"));
         }
     }
 
-    fn unmark_auto_fulltext_attempted(&self, feed_id: &str, article_id: &str) {
+    fn unmark_auto_fulltext_attempted(&self, feed_id: &str, article_id: &str, generation: i64) {
         if let Ok(mut map) = self.attempted_auto_fulltext.lock() {
             if let Some(set) = map.get_mut(feed_id) {
-                set.remove(article_id);
+                set.remove(&format!("{generation}:{article_id}"));
             }
         }
     }
@@ -408,9 +411,12 @@ impl RssService {
         // global `in_flight` deduplication.
         let mut budget = MAX_IMAGES_PER_FEED_REFRESH;
         let mut incomplete = false;
-        let _ = self
+        if let Err(e) = self
             .backfill_pending_rss_media(None, true, &mut budget, &mut incomplete)
-            .await;
+            .await
+        {
+            eprintln!("[kuu] Media backfill: {e}");
+        }
     }
 
     /// Backfills due, uncached RSS images strictly from persisted `article_pending_media` rows
@@ -421,9 +427,9 @@ impl RssService {
         require_enabled_feed: bool,
         remaining_budget: &mut usize,
         media_incomplete: &mut bool,
-    ) -> usize {
+    ) -> Result<usize, String> {
         if *remaining_budget == 0 {
-            return 0;
+            return Ok(0);
         }
         // P1-1: Never eagerly grab summary images for articles currently undergoing full-text upgrade.
         let upgrading_snapshot: HashSet<String> = self
@@ -442,36 +448,43 @@ impl RssService {
         };
 
         let now_ms = Utc::now().timestamp_millis();
-        let pending_rows = match self
+        let pending_rows = self
             .db
             .list_pending_media_for_backfill(feed_id, require_enabled_feed, now_ms, 400)
-            .await
-        {
-            Ok(list) => list,
-            Err(_) => return 0,
-        };
+            .await?;
 
         // Preserve DB ordering (`next_retry_at ASC, created_at ASC`) while grouping per (article_id, rev)
-        let mut groups: Vec<(String, i64, Vec<String>)> = Vec::new();
-        let mut group_idx: HashMap<(String, i64), usize> = HashMap::new();
+        let mut groups: Vec<(String, i64, i64, Vec<String>)> = Vec::new();
+        let mut group_idx: HashMap<(String, i64, i64), usize> = HashMap::new();
         for row in pending_rows {
-            if upgrading_snapshot.contains(&row.article_id) {
+            if upgrading_snapshot.contains(&format!("{}:{}", row.trash_generation, row.article_id))
+            {
                 continue;
             }
-            let key = (row.article_id.clone(), row.content_revision);
+            let key = (
+                row.article_id.clone(),
+                row.content_revision,
+                row.trash_generation,
+            );
             if let Some(&idx) = group_idx.get(&key) {
-                groups[idx].2.push(row.original_url);
+                groups[idx].3.push(row.original_url);
             } else {
                 let idx = groups.len();
                 group_idx.insert(key, idx);
-                groups.push((row.article_id, row.content_revision, vec![row.original_url]));
+                groups.push((
+                    row.article_id,
+                    row.content_revision,
+                    row.trash_generation,
+                    vec![row.original_url],
+                ));
             }
         }
 
         let mut queued_total = 0usize;
-        for (article_id, rev, urls) in groups {
+        for (article_id, rev, generation, urls) in groups {
             let outcome = self.media_queue.enqueue_rss_budgeted(
                 ImageJob {
+                    expected_trash_generation: generation,
                     article_id,
                     expected_content_revision: rev,
                     urls,
@@ -498,7 +511,7 @@ impl RssService {
                 }
             }
         }
-        queued_total
+        Ok(queued_total)
     }
 
     async fn run_cpu_bounded<T, F>(&self, f: F) -> Result<T, String>
@@ -533,11 +546,17 @@ impl RssService {
         }
     }
 
-    fn emit_article_content_updated(&self, article_id: &str, content_revision: i64) {
+    fn emit_article_content_updated(
+        &self,
+        trash_generation: i64,
+        article_id: &str,
+        content_revision: i64,
+    ) {
         if let Some(ref handle) = self.app_handle {
             let _ = handle.emit(
                 EVENT_ARTICLE_CONTENT_UPDATED,
                 ArticleContentUpdatedPayload {
+                    trash_generation,
                     article_id: article_id.to_string(),
                     content_revision,
                 },
@@ -932,7 +951,9 @@ impl RssService {
                 error: None,
             });
         };
-        if trigger == RefreshTrigger::Scheduled && !latest_rec.item.enabled {
+        if (trigger == RefreshTrigger::Scheduled || feed_rec.item.enabled)
+            && !latest_rec.item.enabled
+        {
             return Ok(FeedRefreshResult {
                 feed_id: latest_rec.item.id,
                 feed_title: latest_rec.item.title,
@@ -945,6 +966,7 @@ impl RssService {
             });
         }
 
+        let require_enabled = trigger == RefreshTrigger::Scheduled || latest_rec.item.enabled;
         // P1-8: Bind conditional validators strictly to stored `etag_source_url`.
         // If `etag_source_url` is absent, skip sending stale unbound validators so this fetch
         // establishes a fresh URL-bound validator.
@@ -987,7 +1009,7 @@ impl RssService {
                 let mut queued_total = 0usize;
                 match self.db.get_feed_record(latest_rec.item.id.clone()).await {
                     Ok(Some(check)) => {
-                        if trigger == RefreshTrigger::Manual || check.item.enabled {
+                        if !require_enabled || check.item.enabled {
                             if check.item.fetch_full_text && check.item.enabled {
                                 let job_kind = if trigger == RefreshTrigger::Scheduled {
                                     MediaJobKind::AutoRss {
@@ -1024,6 +1046,31 @@ impl RssService {
                                 }
                             }
                             if commit_error.is_none() {
+                                match self
+                                    .backfill_pending_rss_media(
+                                        Some(latest_rec.item.id.clone()),
+                                        require_enabled,
+                                        &mut budget,
+                                        &mut incomplete,
+                                    )
+                                    .await
+                                {
+                                    Ok(n) => queued_total += n,
+                                    Err(err) => {
+                                        let msg = sanitize_error_message(&err);
+                                        let _ = self
+                                            .db
+                                            .record_feed_refresh_error(
+                                                latest_rec.item.id.clone(),
+                                                now,
+                                                msg.clone(),
+                                            )
+                                            .await;
+                                        commit_error = Some(msg)
+                                    }
+                                }
+                            }
+                            if commit_error.is_none() {
                                 if let Err(err) = self
                                     .db
                                     .record_feed_refresh_success(
@@ -1035,6 +1082,7 @@ impl RssService {
                                         None,
                                         None,
                                         true,
+                                        require_enabled,
                                     )
                                     .await
                                 {
@@ -1047,17 +1095,6 @@ impl RssService {
                     Err(err) => {
                         commit_error = Some(sanitize_error_message(&err));
                     }
-                }
-                if commit_error.is_none() {
-                    let backfilled = self
-                        .backfill_pending_rss_media(
-                            Some(latest_rec.item.id.clone()),
-                            trigger == RefreshTrigger::Scheduled,
-                            &mut budget,
-                            &mut incomplete,
-                        )
-                        .await;
-                    queued_total += backfilled;
                 }
                 FeedRefreshResult {
                     feed_id: latest_rec.item.id,
@@ -1087,7 +1124,7 @@ impl RssService {
                         etag,
                         last_modified,
                         Some(final_url),
-                        trigger == RefreshTrigger::Scheduled,
+                        require_enabled,
                     )
                     .await
                 }
@@ -1217,6 +1254,7 @@ impl RssService {
                     content_revision,
                 }) => {
                     added_count += 1;
+                    let generation = 0; // new row, guaranteed by the INSERT
 
                     // P1-1 / P1-3: Revision-1 pending candidates were already persisted atomically
                     // inside `upsert_rss_item` (held back 30s when auto full-text runs so background
@@ -1225,6 +1263,7 @@ impl RssService {
                         auto_fulltext_used += 1;
                         match self
                             .fetch_article_full_text_auto_resolve(
+                                generation,
                                 feed.id.clone(),
                                 article_id.clone(),
                                 content_revision,
@@ -1239,13 +1278,21 @@ impl RssService {
                             Err(AutoFullTextError::Database(err)) => {
                                 // P1-1: Database error during auto full-text MUST abort commit of
                                 // ETag / last_success_at while keeping rev-1 summary & candidates intact.
-                                self.unmark_auto_fulltext_attempted(&feed.id, &article_id);
+                                self.unmark_auto_fulltext_attempted(
+                                    &feed.id,
+                                    &article_id,
+                                    generation,
+                                );
                                 db_error = Some(err);
                                 break;
                             }
                             res @ (Ok(None) | Err(AutoFullTextError::Fallbackable(_))) => {
                                 // P2-3: Record attempted so backfill in the same refresh never retries the same failed/unchanged URL.
-                                self.mark_auto_fulltext_attempted(&feed.id, &article_id);
+                                self.mark_auto_fulltext_attempted(
+                                    &feed.id,
+                                    &article_id,
+                                    generation,
+                                );
                                 if let Err(AutoFullTextError::Fallbackable(reason)) = res {
                                     eprintln!(
                                         "[kuu] Auto full-text fallback for {} ({}): {}",
@@ -1264,29 +1311,22 @@ impl RssService {
                                         feed.id.clone(),
                                         article_id.clone(),
                                         require_enabled_now,
+                                        generation,
+                                        content_revision,
+                                        !summary_image_urls.is_empty(),
                                     )
                                     .await
                                 {
-                                    Ok(true) => {}
-                                    Ok(false) => {
+                                    Ok(crate::db::Eligibility::Eligible) => {}
+                                    Ok(
+                                        crate::db::Eligibility::ArticleUnavailable
+                                        | crate::db::Eligibility::StaleGeneration,
+                                    ) => continue,
+                                    Ok(crate::db::Eligibility::FeedUnavailable) => {
                                         feed_aborted = true;
                                         break;
                                     }
                                     Err(err) => {
-                                        db_error = Some(err);
-                                        break;
-                                    }
-                                }
-                                // P1-1: Release 30s holdback on rev-1 pending media (NEVER swallow DB error!).
-                                if !summary_image_urls.is_empty() {
-                                    if let Err(err) = self
-                                        .db
-                                        .mark_pending_media_ready_now(
-                                            article_id.clone(),
-                                            content_revision,
-                                        )
-                                        .await
-                                    {
                                         db_error = Some(err);
                                         break;
                                     }
@@ -1298,11 +1338,22 @@ impl RssService {
                         if require_feed_enabled {
                             match self
                                 .db
-                                .check_feed_article_active(feed.id.clone(), article_id.clone(), true)
+                                .check_feed_article_active(
+                                    feed.id.clone(),
+                                    article_id.clone(),
+                                    true,
+                                    generation,
+                                    content_revision,
+                                    false,
+                                )
                                 .await
                             {
-                                Ok(true) => {}
-                                Ok(false) => {
+                                Ok(crate::db::Eligibility::Eligible) => {}
+                                Ok(
+                                    crate::db::Eligibility::ArticleUnavailable
+                                    | crate::db::Eligibility::StaleGeneration,
+                                ) => continue,
+                                Ok(crate::db::Eligibility::FeedUnavailable) => {
                                     feed_aborted = true;
                                     break;
                                 }
@@ -1318,6 +1369,7 @@ impl RssService {
                     if !final_image_urls.is_empty() {
                         let outcome = self.media_queue.enqueue_rss_budgeted(
                             ImageJob {
+                                expected_trash_generation: generation,
                                 article_id,
                                 expected_content_revision: final_rev,
                                 urls: final_image_urls,
@@ -1347,7 +1399,7 @@ impl RssService {
                     linked_count += 1;
                 }
                 Ok(RssUpsertOutcome::Duplicate { .. })
-                | Ok(RssUpsertOutcome::SkippedConflict) => {
+                | Ok(RssUpsertOutcome::SkippedTrashed | RssUpsertOutcome::SkippedConflict) => {
                     skipped_count += 1;
                 }
                 Ok(RssUpsertOutcome::SkippedFeedDeleted) => {
@@ -1399,7 +1451,10 @@ impl RssService {
                     &mut media_incomplete,
                 )
                 .await;
-            media_queued_count += backfilled;
+            match backfilled {
+                Ok(n) => media_queued_count += n,
+                Err(e) => db_error = Some(e),
+            }
         }
 
         // CRITICAL: Commit etag / last_modified / etag_source_url / last_success_at ONLY when:
@@ -1449,6 +1504,7 @@ impl RssService {
                                     Some(bundle.description)
                                 },
                                 false,
+                                require_feed_enabled || feed.enabled,
                             )
                             .await
                         {
@@ -1508,28 +1564,34 @@ impl RssService {
                 break;
             }
             let exhausted = candidates.len() < PAGE_SIZE;
-            if let Some((last_id, _, last_clipped_at)) = candidates.last() {
+            if let Some((last_id, _, last_clipped_at, _)) = candidates.last() {
                 cursor = Some((*last_clipped_at, last_id.clone()));
             }
 
-            for (article_id, rev, _clipped_at) in candidates {
+            for (article_id, rev, _clipped_at, generation) in candidates {
                 if used >= remaining_slots {
                     break;
                 }
-                if self.is_auto_fulltext_attempted(&feed.id, &article_id) {
+                if self.is_auto_fulltext_attempted(&feed.id, &article_id, generation) {
                     continue;
                 }
-                self.mark_auto_fulltext_attempted(&feed.id, &article_id);
+                self.mark_auto_fulltext_attempted(&feed.id, &article_id, generation);
                 used += 1;
 
                 match self
-                    .fetch_article_full_text_auto_resolve(feed.id.clone(), article_id.clone(), rev)
+                    .fetch_article_full_text_auto_resolve(
+                        generation,
+                        feed.id.clone(),
+                        article_id.clone(),
+                        rev,
+                    )
                     .await
                 {
                     Ok(Some((upgraded_rev, upgraded_imgs))) => {
                         if !upgraded_imgs.is_empty() && *queued_images_budget > 0 {
                             let outcome = self.media_queue.enqueue_rss_budgeted(
                                 ImageJob {
+                                    expected_trash_generation: generation,
                                     article_id,
                                     expected_content_revision: upgraded_rev,
                                     urls: upgraded_imgs,
@@ -1559,7 +1621,7 @@ impl RssService {
                     }
                     Ok(None) | Err(AutoFullTextError::Fallbackable(_)) => {}
                     Err(AutoFullTextError::Database(err)) => {
-                        self.unmark_auto_fulltext_attempted(&feed.id, &article_id);
+                        self.unmark_auto_fulltext_attempted(&feed.id, &article_id, generation);
                         return Err(err);
                     }
                 }
@@ -1576,9 +1638,50 @@ impl RssService {
     /// both before touching the network and atomically inside the SQLite write transaction.
     pub async fn fetch_article_full_text_auto_for_reader(
         &self,
+        generation: i64,
         article_id: String,
+
         expected_content_revision: i64,
     ) -> Result<FullTextFetchResult, String> {
+        // Even the busy and no-op paths must not hand an old caller a restored article.
+        self.db
+            .require_active(article_id.clone(), generation)
+            .await?;
+        let result = self
+            .fetch_article_full_text_auto_for_reader_inner(
+                generation,
+                article_id.clone(),
+                expected_content_revision,
+            )
+            .await;
+        self.db.require_active(article_id, generation).await?;
+        if result
+            .as_ref()
+            .is_ok_and(|v| v.article.summary.trash_generation != generation)
+        {
+            return Err("StaleGeneration".into());
+        }
+        result
+    }
+
+    async fn fetch_article_full_text_auto_for_reader_inner(
+        &self,
+        generation: i64,
+        article_id: String,
+
+        expected_content_revision: i64,
+    ) -> Result<FullTextFetchResult, String> {
+        let meta = self
+            .db
+            .get_article_for_full_text_check(article_id.clone())
+            .await?
+            .ok_or("ArticleUnavailable")?;
+        if meta.trash_generation != generation {
+            return Err("StaleGeneration".into());
+        }
+        if meta.frozen && meta.source_type == "rss" {
+            return Err("ArticleFrozen".into());
+        }
         let Some(feed_id) = self
             .db
             .find_eligible_auto_fulltext_feed_for_article(article_id.clone())
@@ -1599,6 +1702,7 @@ impl RssService {
 
         match self
             .fetch_article_full_text_auto_resolve(
+                generation,
                 feed_id.clone(),
                 article_id.clone(),
                 expected_content_revision,
@@ -1610,6 +1714,7 @@ impl RssService {
                 if !urls.is_empty() {
                     let outcome = self.media_queue.enqueue_rss_budgeted(
                         ImageJob {
+                            expected_trash_generation: generation,
                             article_id: article_id.clone(),
                             expected_content_revision: upgraded_rev,
                             urls,
@@ -1662,13 +1767,16 @@ impl RssService {
     /// - `Err(AutoFullTextError::Database(_))` on any SQLite failure (caller MUST abort ETag/success commit).
     async fn fetch_article_full_text_auto_resolve(
         &self,
+        generation: i64,
         feed_id: String,
         article_id: String,
+
         expected_content_revision: i64,
     ) -> Result<Option<(i64, Vec<String>)>, AutoFullTextError> {
-        let Some(_guard) =
-            SetLockGuard::try_acquire(self.upgrading_articles.clone(), article_id.clone())
-        else {
+        let Some(_guard) = SetLockGuard::try_acquire(
+            self.upgrading_articles.clone(),
+            format!("{generation}:{article_id}"),
+        ) else {
             return Ok(None);
         };
 
@@ -1691,7 +1799,9 @@ impl RssService {
         else {
             return Ok(None);
         };
-        if meta.source_type != "rss"
+        if meta.trash_generation != generation
+            || meta.frozen
+            || meta.source_type != "rss"
             || meta.user_edited
             || meta.highlight_count > 0
             || meta.content_revision != expected_content_revision
@@ -1773,7 +1883,9 @@ impl RssService {
                         else {
                             return Ok(None);
                         };
-                        if recheck_meta.source_type != "rss"
+                        if recheck_meta.trash_generation != generation
+                            || recheck_meta.frozen
+                            || recheck_meta.source_type != "rss"
                             || recheck_meta.user_edited
                             || recheck_meta.highlight_count > 0
                             || recheck_meta.content_revision != expected_content_revision
@@ -1817,7 +1929,9 @@ impl RssService {
             else {
                 return Ok(None);
             };
-            if recheck_meta.source_type != "rss"
+            if recheck_meta.trash_generation != generation
+                || recheck_meta.frozen
+                || recheck_meta.source_type != "rss"
                 || recheck_meta.user_edited
                 || recheck_meta.highlight_count > 0
                 || recheck_meta.content_revision != expected_content_revision
@@ -1837,9 +1951,10 @@ impl RssService {
         // Final write transaction atomically re-verifies feed state (exists, enabled=1, fetch_full_text=1, link)
         // AND article invariants (RSS, unedited, no highlights, revision match, visible text richer),
         // attaches pre-cached inline images, and seeds rev-2 `article_pending_media` rows in the same commit.
-        let outcome = self
+        let outcome = match self
             .db
             .upgrade_full_text_with_candidates(
+                generation,
                 Some(feed_id),
                 article_id.clone(),
                 expected_content_revision,
@@ -1850,27 +1965,68 @@ impl RssService {
                 Some(final_url_for_ref),
             )
             .await
-            .map_err(AutoFullTextError::Database)?;
+        {
+            Ok(o) => o,
+            Err(e) if matches!(e.as_str(), "StaleGeneration" | "ArticleUnavailable") => {
+                return Ok(None)
+            }
+            Err(e) => return Err(AutoFullTextError::Database(e)),
+        };
 
         if !outcome.upgraded {
             return Ok(None);
         }
 
         // P1-5: Notify open reader views so stale revision can safely sync without waiting for images.
-        self.emit_article_content_updated(&article_id, outcome.article.summary.content_revision);
+        self.emit_article_content_updated(
+            generation,
+            &article_id,
+            outcome.article.summary.content_revision,
+        );
         Ok(Some((outcome.article.summary.content_revision, urls)))
     }
 
     /// Foreground manual full-text fetch triggered by the user. Still supports unsubscribed RSS articles.
     pub async fn fetch_article_full_text(
         &self,
+        generation: i64,
         article_id: String,
+
+        expected_content_revision: i64,
+    ) -> Result<FullTextFetchResult, String> {
+        // Even the busy and no-op paths must not hand an old caller a restored article.
+        self.db
+            .require_active(article_id.clone(), generation)
+            .await?;
+        let result = self
+            .fetch_article_full_text_inner(
+                generation,
+                article_id.clone(),
+                expected_content_revision,
+            )
+            .await;
+        self.db.require_active(article_id, generation).await?;
+        if result
+            .as_ref()
+            .is_ok_and(|v| v.article.summary.trash_generation != generation)
+        {
+            return Err("StaleGeneration".into());
+        }
+        result
+    }
+
+    async fn fetch_article_full_text_inner(
+        &self,
+        generation: i64,
+        article_id: String,
+
         expected_content_revision: i64,
     ) -> Result<FullTextFetchResult, String> {
         // RAII guard prevents concurrent full-text fetches on the same article.
-        let Some(_guard) =
-            SetLockGuard::try_acquire(self.upgrading_articles.clone(), article_id.clone())
-        else {
+        let Some(_guard) = SetLockGuard::try_acquire(
+            self.upgrading_articles.clone(),
+            format!("{generation}:{article_id}"),
+        ) else {
             let current = self
                 .db
                 .get_article(article_id.clone())
@@ -1892,6 +2048,12 @@ impl RssService {
 
         // Fast pre-check before touching the network (db.upgrade_article_full_text ALSO
         // enforces every check atomically inside the SQLite write transaction).
+        if meta.trash_generation != generation {
+            return Err("StaleGeneration".into());
+        }
+        if meta.frozen && meta.source_type == "rss" {
+            return Err("ArticleFrozen".into());
+        }
         let precheck_reject = if meta.source_type != "rss" {
             Some("仅支持对 RSS 来源文章抓取全文")
         } else if meta.user_edited {
@@ -1987,6 +2149,12 @@ impl RssService {
                         else {
                             return Err(format!("Article not found: {article_id}"));
                         };
+                        if recheck_meta.trash_generation != generation {
+                            return Err("StaleGeneration".into());
+                        }
+                        if recheck_meta.frozen {
+                            return Err("ArticleFrozen".into());
+                        }
                         if recheck_meta.source_type != "rss"
                             || recheck_meta.user_edited
                             || recheck_meta.highlight_count > 0
@@ -2030,6 +2198,12 @@ impl RssService {
             else {
                 return Err(format!("Article not found: {article_id}"));
             };
+            if recheck_meta.trash_generation != generation {
+                return Err("StaleGeneration".into());
+            }
+            if recheck_meta.frozen {
+                return Err("ArticleFrozen".into());
+            }
             if recheck_meta.source_type != "rss"
                 || recheck_meta.user_edited
                 || recheck_meta.highlight_count > 0
@@ -2059,6 +2233,7 @@ impl RssService {
         let outcome = self
             .db
             .upgrade_full_text_with_candidates(
+                generation,
                 None,
                 article_id.clone(),
                 expected_content_revision,
@@ -2072,9 +2247,14 @@ impl RssService {
 
         let mut media_queued_count = 0usize;
         if outcome.upgraded {
-            self.emit_article_content_updated(&article_id, outcome.article.summary.content_revision);
+            self.emit_article_content_updated(
+                generation,
+                &article_id,
+                outcome.article.summary.content_revision,
+            );
             if !urls.is_empty() {
                 let (res, count) = self.media_queue.enqueue_clip_with_count(ImageJob {
+                    expected_trash_generation: generation,
                     article_id,
                     expected_content_revision: outcome.article.summary.content_revision,
                     urls,
@@ -6018,14 +6198,360 @@ mod tests {
         let rec_after_ok = db2.get_feed_record(feed2_id.clone()).await.unwrap().unwrap();
         assert_eq!(rec_after_ok.etag.as_deref(), Some("\"etag-budget-v1\""));
 
-        let retry_304 = svc3.refresh_feed(feed2_id).await.unwrap();
+        let retry_304 = svc3.refresh_feed(feed2_id.clone()).await.unwrap();
         assert!(retry_304.not_modified);
         assert_eq!(
             retry_304.media_queued_count, 100,
             "HTTP 304 refresh must still backfill uncached rev-2 images from persisted content_markdown"
         );
+        let before = db2
+            .get_feed_record(feed2_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        rusqlite::Connection::open(dir2.path().join("kuu.sqlite"))
+            .unwrap()
+            .execute_batch("UPDATE feeds SET last_success_at=123; DROP TABLE article_pending_media")
+            .unwrap();
+        let failed = svc3.refresh_feed(feed2_id.clone()).await.unwrap();
+        assert!(failed.error.is_some());
+        let after = db2.get_feed_record(feed2_id).await.unwrap().unwrap();
+        assert_eq!(before.etag, after.etag);
+        assert_eq!(after.item.last_success_at, Some(123));
     }
 
+    #[tokio::test]
+    async fn queued_media_late_success_and_failure_leave_new_generation_untouched() {
+        use crate::media::MediaJobKind;
+        for succeeds in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path()).unwrap();
+            let other = Database::open(dir.path()).unwrap();
+            let id = db
+                .list_articles(Default::default())
+                .await
+                .unwrap()
+                .items
+                .remove(0)
+                .id;
+            let c = rusqlite::Connection::open(dir.path().join("kuu.sqlite")).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/image", listener.local_addr().unwrap());
+            let (entered, mut calls) = tokio::sync::mpsc::channel(2);
+            let release = Arc::new(tokio::sync::Notify::new());
+            let gate = release.clone();
+            let count = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route(
+                "/image",
+                get(move || {
+                    let (gate, entered) = (gate.clone(), entered.clone());
+                    let number = count.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        entered.send(number).await.unwrap();
+                        if number == 0 {
+                            gate.notified().await;
+                            if !succeeds {
+                                return StatusCode::NOT_FOUND.into_response();
+                            }
+                        }
+                        ([("content-type", "image/png")], make_valid_test_png_bytes())
+                            .into_response()
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let log = events.clone();
+            let queue = MediaCacheQueue::notifying_queue_for_test(
+                db.clone(),
+                Arc::new(move |_, g| log.lock().unwrap().push(g)),
+            );
+            db.enqueue_pending_media_rows(0, id.clone(), 1, vec![url.clone()], None, true)
+                .await
+                .unwrap();
+            let job = |g| ImageJob {
+                article_id: id.clone(),
+                expected_trash_generation: g,
+                expected_content_revision: 1,
+                urls: vec![url.clone()],
+                kind: MediaJobKind::ManualRetry,
+            };
+            assert_eq!(queue.enqueue_clip(job(0)), EnqueueResult::Enqueued);
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), calls.recv())
+                    .await
+                    .unwrap(),
+                Some(0)
+            );
+            other
+                .delete_article(other.delete_preview(id.clone(), 0).await.unwrap())
+                .await
+                .unwrap();
+            other.restore(id.clone(), 1).await.unwrap();
+            let rows = || {
+                c.query_row("SELECT attempt_count,next_retry_at,last_error,(SELECT count(*) FROM article_media),(SELECT count(*) FROM media_assets),(SELECT lead_image_hash FROM articles LIMIT 1) FROM article_pending_media WHERE article_id=?", [&id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, usize>(3)?,
+                        r.get::<_, usize>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .unwrap()
+            };
+            let before = rows();
+            release.notify_one();
+            assert!(
+                queue
+                    .wait_until_idle(std::time::Duration::from_secs(10))
+                    .await
+            );
+            assert_eq!(before, rows());
+            assert!(events.lock().unwrap().is_empty());
+            assert_eq!(queue.enqueue_clip(job(1)), EnqueueResult::Enqueued);
+            assert!(
+                queue
+                    .wait_until_idle(std::time::Duration::from_secs(10))
+                    .await
+            );
+            assert_eq!(calls.try_recv().unwrap(), 1);
+            assert_eq!(*events.lock().unwrap(), [1]);
+            assert_eq!(
+                db.get_article(id).await.unwrap().unwrap().media_map.len(),
+                1
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_pause_during_304_backfill_and_fulltext_generation_race() {
+        use crate::db::Eligibility;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let other = Database::open(dir.path()).unwrap();
+        let c = rusqlite::Connection::open(dir.path().join("kuu.sqlite")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let xml=format!("<rss version='2.0'><channel><title>Test</title><link>{base}</link><item><guid>g</guid><title>Title</title><link>{base}/post</link><description>简介</description></item></channel></rss>");
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let resume = gate.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let app = Router::new()
+            .route(
+                "/rss",
+                get(move |h: AxumHeaders| {
+                    let xml = xml.clone();
+                    async move {
+                        if h.contains_key("if-none-match") {
+                            (StatusCode::NOT_MODIFIED, [("etag", "\"new\"")]).into_response()
+                        } else {
+                            (
+                                [("content-type", "application/rss+xml"), ("etag", "\"old\"")],
+                                xml,
+                            )
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/post",
+                get(move || {
+                    let resume = resume.clone();
+                    let tx = tx.clone();
+                    async move {
+                        tx.send(()).await.unwrap();
+                        resume.notified().await;
+                        (
+                            [("content-type", "text/html")],
+                            format!(
+                                "<article><h1>Title</h1><p>{}</p></article>",
+                                "足够完整的正文内容和技术说明。".repeat(100)
+                            ),
+                        )
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (mq, _, _) = MediaCacheQueue::new_with_channels_for_test(4, 4);
+        let svc = RssService::new_allow_loopback_for_test(db.clone(), mq, None);
+        let feed = svc
+            .add_feed(AddFeedInput {
+                url: format!("{base}/rss"),
+                folder: None,
+                fetch_interval_min: Some(30),
+                fetch_full_text: Some(false),
+            })
+            .await
+            .unwrap()
+            .feed
+            .id;
+        let id: String = c
+            .query_row("SELECT article_id FROM feed_entries", [], |r| r.get(0))
+            .unwrap();
+        c.execute_batch("UPDATE feeds SET last_success_at=77,fetch_full_text=1;
+        INSERT INTO article_pending_media(article_id,content_revision,original_url,next_retry_at,created_at) SELECT article_id,1,'https://cdn.example.org/a',9000000000000,1 FROM feed_entries").unwrap();
+        let task = {
+            let s = svc.clone();
+            let f = feed.clone();
+            tokio::spawn(async move {
+                s.refresh_feed_internal(f, RefreshTrigger::Scheduled)
+                    .await
+                    .unwrap()
+            })
+        };
+        let timeout = std::time::Duration::from_secs(8);
+        tokio::time::timeout(timeout, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        c.execute_batch("UPDATE feeds SET enabled=0").unwrap();
+        gate.notify_one();
+        assert!(task.await.unwrap().not_modified);
+        let record = db.get_feed_record(feed.clone()).await.unwrap().unwrap();
+        assert_eq!(record.etag.as_deref(), Some("\"old\""));
+        assert_eq!(record.item.last_success_at, Some(77));
+        assert_eq!(
+            db.check_feed_article_active(feed.clone(), id.clone(), true, 0, 1, true)
+                .await
+                .unwrap(),
+            Eligibility::FeedUnavailable
+        );
+        assert!(svc.refresh_feed(feed.clone()).await.unwrap().not_modified);
+        assert_eq!(
+            db.get_feed_record(feed.clone())
+                .await
+                .unwrap()
+                .unwrap()
+                .etag
+                .as_deref(),
+            Some("\"new\"")
+        );
+        c.execute_batch("UPDATE feeds SET enabled=1").unwrap();
+        for g in 0..2 {
+            let task = {
+                let s = svc.clone();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    if g == 0 {
+                        s.fetch_article_full_text(g, id, 1).await
+                    } else {
+                        s.fetch_article_full_text_auto_for_reader(g, id, 1).await
+                    }
+                })
+            };
+            tokio::time::timeout(timeout, rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            other
+                .delete_article(other.delete_preview(id.clone(), g).await.unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                svc.fetch_article_full_text(g, id.clone(), 1)
+                    .await
+                    .unwrap_err(),
+                "StaleGeneration"
+            );
+            other.restore(id.clone(), g + 1).await.unwrap();
+            assert_eq!(
+                svc.fetch_article_full_text_auto_for_reader(g, id.clone(), 1)
+                    .await
+                    .unwrap_err(),
+                "StaleGeneration"
+            );
+            assert_eq!(
+                db.check_feed_article_active(feed.clone(), id.clone(), true, g, 1, true)
+                    .await
+                    .unwrap(),
+                Eligibility::StaleGeneration
+            );
+            gate.notify_one();
+            assert_eq!(task.await.unwrap().unwrap_err(), "StaleGeneration");
+            assert_eq!(
+                db.get_article(id.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .summary
+                    .content_revision,
+                1
+            );
+        }
+        let due = || {
+            c.query_row("SELECT next_retry_at FROM article_pending_media WHERE article_id=?", [&id], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(
+            db.check_feed_article_active(feed.clone(), id.clone(), true, 2, 2, true)
+                .await
+                .unwrap(),
+            Eligibility::ArticleUnavailable
+        );
+        assert_eq!(due(), 9000000000000);
+        assert_eq!(
+            db.check_feed_article_active(feed, id.clone(), true, 2, 1, true)
+                .await
+                .unwrap(),
+            Eligibility::Eligible
+        );
+        assert_eq!(due(), 0);
+        server.abort();
+    }
+    #[tokio::test]
+    async fn soft_delete_first_entry_while_fetching_does_not_abort_feed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let other = Database::open(dir.path()).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let xml=format!("<rss version='2.0'><channel><title>Feed</title><link>{base}</link>{}</channel></rss>",(1..=3).map(|i|format!("<item><guid>{i}</guid><title>{i}</title><link>{base}/{i}</link><description>摘要</description></item>")).collect::<String>());
+        let app = Router::new()
+            .route(
+                "/rss",
+                get(move || async move { ([("content-type", "application/rss+xml")], xml) }),
+            )
+            .fallback(get(move |uri: axum::http::Uri| {
+                let db = other.clone();
+                async move {
+                    if uri.path() == "/1" {
+                        let articles = db.list_articles(Default::default()).await.unwrap();
+                        let first = articles
+                            .items
+                            .iter()
+                            .find(|a| a.original_url.ends_with("/1"))
+                            .unwrap();
+                        db.delete_article(db.delete_preview(first.id.clone(), 0).await.unwrap())
+                            .await
+                            .unwrap();
+                    }
+                    StatusCode::BAD_GATEWAY
+                }
+            }));
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let (mq, _, _) = MediaCacheQueue::new_with_channels_for_test(4, 4);
+        let svc = RssService::new_allow_loopback_for_test(db.clone(), mq, None);
+        let added = svc
+            .add_feed(AddFeedInput {
+                url: format!("{base}/rss"),
+                folder: None,
+                fetch_interval_min: Some(30),
+                fetch_full_text: Some(true),
+            })
+            .await
+            .unwrap();
+        let result = added.initial_refresh.unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.added_count, 3);
+        assert_eq!(db.trash_page(None, None).await.unwrap().len(), 1);
+        assert_eq!(db.get_rss_stats().await.unwrap().total_rss_articles, 2);
+        svc.mark_auto_fulltext_attempted("feed", "id", 0);
+        assert!(!svc.is_auto_fulltext_attempted("feed", "id", 1));
+    }
     #[tokio::test]
     async fn add_feed_preallocates_lock_and_cross_origin_redirect_binds_etag_source_url() {
         let dir = tempfile::tempdir().unwrap();
@@ -6155,6 +6681,7 @@ mod tests {
             .unwrap();
         let resolved = svc
             .fetch_article_full_text_auto_resolve(
+                0,
                 added.feed.id.clone(),
                 articles.items[0].id.clone(),
                 1,
@@ -6417,16 +6944,24 @@ mod tests {
         let mut inc1 = false;
         let q1 = svc
             .backfill_pending_rss_media(Some(added.feed.id.clone()), false, &mut b1, &mut inc1)
-            .await;
-        assert_eq!(q1, 0, "In-flight download must not be re-enqueued by feed backfill");
+            .await
+            .unwrap();
+        assert_eq!(
+            q1, 0,
+            "In-flight download must not be re-enqueued by feed backfill"
+        );
         assert!(!inc1);
 
         let mut b2 = MAX_IMAGES_PER_FEED_REFRESH;
         let mut inc2 = false;
         let q2 = svc
             .backfill_pending_rss_media(None, true, &mut b2, &mut inc2)
-            .await;
-        assert_eq!(q2, 0, "In-flight download must not be re-enqueued by global backfill");
+            .await
+            .unwrap();
+        assert_eq!(
+            q2, 0,
+            "In-flight download must not be re-enqueued by global backfill"
+        );
         assert!(!inc2);
 
         let dup_ref = svc.refresh_feed(added.feed.id.clone()).await.unwrap();
@@ -6530,7 +7065,14 @@ mod tests {
             if i < 50 {
                 let url = format!("https://cdn.starve.example.com/img-{i}.png");
                 let _ = db
-                    .enqueue_pending_media_rows(article_id.clone(), 1, vec![url.clone()], None, false)
+                    .enqueue_pending_media_rows(
+                        0,
+                        article_id.clone(),
+                        1,
+                        vec![url.clone()],
+                        None,
+                        false,
+                    )
                     .await
                     .unwrap();
                 let mut m = synth.clone();
@@ -6540,6 +7082,7 @@ mod tests {
                 art_51_id = article_id.clone();
                 let _ = db
                     .enqueue_pending_media_rows(
+                        0,
                         article_id,
                         1,
                         vec![art_51_img.clone()],
@@ -6558,7 +7101,8 @@ mod tests {
         let mut incomplete = false;
         let queued = svc
             .backfill_pending_rss_media(None, true, &mut budget, &mut incomplete)
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(queued, 1, "51st article's missing image must be recovered in 1 backfill");
         assert!(!incomplete);
@@ -6721,7 +7265,8 @@ mod tests {
         let mut inc0 = false;
         let q0 = svc
             .backfill_pending_rss_media(None, true, &mut b0, &mut inc0)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(q0, 0, "Global backfill must skip paused (enabled=0) feeds");
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(paused_hits.load(Ordering::SeqCst), 0);
@@ -6769,7 +7314,8 @@ mod tests {
         let mut inc1 = false;
         let q1 = svc
             .backfill_pending_rss_media(None, true, &mut b1, &mut inc1)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(q1, 0);
         tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -6915,14 +7461,22 @@ mod tests {
         let mut i1 = false;
         let q1 = svc
             .backfill_pending_rss_media(Some(added.feed.id.clone()), false, &mut b1, &mut i1)
-            .await;
+            .await
+            .unwrap();
         let mut b2 = MAX_IMAGES_PER_FEED_REFRESH;
         let mut i2 = false;
         let q2 = svc
             .backfill_pending_rss_media(None, true, &mut b2, &mut i2)
-            .await;
-        assert_eq!(q1, 0, "Backed-off / permanent failures must not retry immediately");
-        assert_eq!(q2, 0, "Global backfill must respect backoff and permanent failure cap");
+            .await
+            .unwrap();
+        assert_eq!(
+            q1, 0,
+            "Backed-off / permanent failures must not retry immediately"
+        );
+        assert_eq!(
+            q2, 0,
+            "Global backfill must respect backoff and permanent failure cap"
+        );
 
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(hits_500.load(Ordering::SeqCst), 1);
@@ -6943,8 +7497,12 @@ mod tests {
         let mut i3 = false;
         let q3 = svc
             .backfill_pending_rss_media(None, true, &mut b3, &mut i3)
-            .await;
-        assert_eq!(q3, 1, "Due 500 URL must retry once (while permanent 404 stays skipped)");
+            .await
+            .unwrap();
+        assert_eq!(
+            q3, 1,
+            "Due 500 URL must retry once (while permanent 404 stays skipped)"
+        );
 
         let mut recorded_500_v2: Option<(i64, i64)> = None;
         for _ in 0..80 {
@@ -7090,7 +7648,8 @@ mod tests {
         let mut inc = false;
         let queued = svc2
             .backfill_pending_rss_media(None, true, &mut budget, &mut inc)
-            .await;
+            .await
+            .unwrap();
         assert_eq!(queued, 1);
 
         let mut attached = false;
@@ -7404,6 +7963,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 mq.enqueue_clip(ImageJob {
+                    expected_trash_generation: 0,
                     article_id: clip.article.summary.id,
                     expected_content_revision: 1,
                     urls: vec![format!("{origin}/hold/{i}")],
@@ -7417,6 +7977,7 @@ mod tests {
         // Enqueue the AutoRss job while all 4 permits are busy (sits queued in rss_rx)
         assert_eq!(
             mq.enqueue_rss(ImageJob {
+                expected_trash_generation: 0,
                 article_id: art_c_id,
                 expected_content_revision: 1,
                 urls: vec![queued_url],
@@ -7564,6 +8125,7 @@ mod tests {
 
         // Mark `url_backoff` as transiently failed so `next_retry_at > now` (60s backoff)
         db.record_pending_media_failure(
+            0,
             article_id.clone(),
             1,
             url_backoff.clone(),
@@ -7577,6 +8139,7 @@ mod tests {
         let mq = MediaCacheQueue::new_allow_loopback_for_test(db.clone(), None);
         assert_eq!(
             mq.enqueue_rss(ImageJob {
+                expected_trash_generation: 0,
                 article_id: article_id.clone(),
                 expected_content_revision: 1,
                 urls: vec![url_cached.clone(), url_backoff.clone()],
@@ -7605,6 +8168,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             mq.enqueue_rss(ImageJob {
+                expected_trash_generation: 0,
                 article_id,
                 expected_content_revision: 1,
                 urls: vec![url_cached, url_backoff],
@@ -8331,13 +8895,13 @@ mod tests {
                 target_id = article_id;
             } else {
                 // Mark the 41 newer articles as already attempted so only the 42nd remains unattempted
-                svc.mark_auto_fulltext_attempted(&feed.id, &article_id);
+                svc.mark_auto_fulltext_attempted(&feed.id, &article_id, 0);
             }
         }
 
         // 1. P1-1: With fetch_full_text=false, reader auto-fetch MUST make ZERO HTTP requests
         let opt_out = svc
-            .fetch_article_full_text_auto_for_reader(target_id.clone(), 1)
+            .fetch_article_full_text_auto_for_reader(0, target_id.clone(), 1)
             .await
             .unwrap();
         assert!(!opt_out.upgraded);
@@ -8511,6 +9075,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 queue.enqueue_clip(ImageJob {
+                    expected_trash_generation: 0,
                     article_id: clip.article.summary.id,
                     expected_content_revision: 1,
                     urls: vec![format!("{origin}/hold/{i}")],
@@ -8522,7 +9087,7 @@ mod tests {
         hold_all_entered.notified().await;
 
         let res = svc
-            .fetch_article_full_text_auto_for_reader(article_id, 1)
+            .fetch_article_full_text_auto_for_reader(0, article_id, 1)
             .await
             .unwrap();
         assert!(res.upgraded);
@@ -8703,7 +9268,7 @@ done
 
         // 1. Worker succeeds -> upgrades directly with Worker Markdown
         let art_ok = seed_article("g1", "/worker-ok").await;
-        let res_ok = svc.fetch_article_full_text(art_ok, 1).await.unwrap();
+        let res_ok = svc.fetch_article_full_text(0, art_ok, 1).await.unwrap();
         assert!(res_ok.upgraded);
         assert!(res_ok
             .article
@@ -8712,13 +9277,13 @@ done
 
         // 2. Worker rejects -> seamlessly falls back to Rust extractor
         let art_fb = seed_article("g2", "/worker-reject-good").await;
-        let res_fb = svc.fetch_article_full_text(art_fb, 1).await.unwrap();
+        let res_fb = svc.fetch_article_full_text(0, art_fb, 1).await.unwrap();
         assert!(res_fb.upgraded);
         assert!(res_fb.article.content_markdown.contains("Rust 兜底抽取"));
 
         // 3. Worker rejects AND Rust raw <body> fallback detects nav dump -> fails without overwriting summary
         let art_nav = seed_article("g3", "/worker-reject-nav").await;
-        let res_nav = svc.fetch_article_full_text(art_nav.clone(), 1).await;
+        let res_nav = svc.fetch_article_full_text(0, art_nav.clone(), 1).await;
         assert!(
             res_nav.is_err(),
             "nav dump should be rejected by Rust quality gate"
@@ -8994,7 +9559,7 @@ done
         let (sent, mut events) = tokio::sync::mpsc::unbounded_channel();
         let queue = MediaCacheQueue::notifying_queue_for_test(
             db.clone(),
-            Arc::new(move |id| {
+            Arc::new(move |id, _| {
                 sent.send(id.to_owned()).unwrap();
             }),
         );
@@ -9231,7 +9796,7 @@ done
         };
 
         let res = svc
-            .fetch_article_full_text(article_id.clone(), 1)
+            .fetch_article_full_text(0, article_id.clone(), 1)
             .await
             .unwrap();
         assert!(res.upgraded, "Large inline-image HTML must upgrade cleanly");
@@ -9636,7 +10201,7 @@ done
                 };
                 if auto {
                     let res = svc
-                        .fetch_article_full_text_auto_resolve(feed.id.clone(), article_id, 1)
+                        .fetch_article_full_text_auto_resolve(0, feed.id.clone(), article_id, 1)
                         .await;
                     if allowed {
                         assert!(matches!(res, Ok(Some((2, _)))), "{res:?}");
@@ -9644,7 +10209,7 @@ done
                         assert!(matches!(res, Err(AutoFullTextError::Fallbackable(_))));
                     }
                 } else {
-                    let res = svc.fetch_article_full_text(article_id, 1).await;
+                    let res = svc.fetch_article_full_text(0, article_id, 1).await;
                     if allowed {
                         assert!(res.unwrap().upgraded);
                     } else {

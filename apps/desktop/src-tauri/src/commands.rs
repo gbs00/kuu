@@ -1,3 +1,4 @@
+use crate::db::export::{self, Artifact};
 use crate::db::Database;
 #[cfg(debug_assertions)]
 use crate::models::{FtsBenchResult, StressSeedResult, WriteBurstResult};
@@ -13,10 +14,11 @@ use crate::models::{
 };
 use crate::picgo::check_picgo_health;
 use crate::rss::RssService;
+use crate::{db::lifecycle::TrashItem, models::generation::parse};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use tauri::State;
+use tauri::{Emitter, Manager, State};
 
 pub struct AppState {
     pub db: Database,
@@ -140,6 +142,7 @@ pub async fn get_article_media(
 
 #[tauri::command]
 pub async fn create_clip(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     payload: ClipPayload,
 ) -> Result<ClipResponse, String> {
@@ -147,8 +150,15 @@ pub async fn create_clip(
         .db
         .upsert_clip(crate::db::ClipOrigin::Manual, payload)
         .await?;
+    if res.deduplicated {
+        let _ = app.emit(
+            crate::models::EVENT_ARTICLE_METADATA_UPDATED,
+            res.article.summary.metadata_event(),
+        );
+    }
     if !res.queue_urls.is_empty() {
         let _ = state.media_queue.enqueue_clip(ImageJob {
+            expected_trash_generation: res.article.summary.trash_generation,
             article_id: res.article.summary.id.clone(),
             expected_content_revision: res.article.summary.content_revision,
             urls: res.queue_urls.clone(),
@@ -164,16 +174,83 @@ pub async fn create_clip(
 
 #[tauri::command]
 pub async fn update_article(
+    expected_trash_generation: String,
     state: State<'_, AppState>,
     id: String,
     patch: UpdateArticlePatch,
 ) -> Result<ArticleDetail, String> {
-    state.db.update_article(id, patch).await
+    state
+        .db
+        .update_article(parse(&expected_trash_generation)?, id, patch)
+        .await
 }
 
 #[tauri::command]
-pub async fn delete_article(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    state.db.delete_article(id).await
+pub async fn delete_preview(
+    state: State<'_, AppState>,
+    id: String,
+    expected_trash_generation: String,
+) -> Result<TrashItem, String> {
+    state
+        .db
+        .delete_preview(id, parse(&expected_trash_generation)?)
+        .await
+}
+#[tauri::command]
+pub async fn get_article_metadata(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<serde_json::Value>, String> {
+    state.db.metadata(id).await
+}
+#[tauri::command]
+pub async fn list_trashed_articles(
+    state: State<'_, AppState>,
+    cursor: Option<(i64, String)>,
+) -> Result<Vec<TrashItem>, String> {
+    state.db.trash_page(cursor, None).await
+}
+#[tauri::command]
+pub async fn delete_article(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    item: TrashItem,
+) -> Result<TrashItem, String> {
+    let out = state.db.delete_article(item).await?;
+    let _ = app.emit("kuu://trash-changed", ());
+    Ok(out)
+}
+#[tauri::command]
+pub async fn restore_article(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    expected_trash_generation: String,
+) -> Result<(), String> {
+    state
+        .db
+        .restore(id, parse(&expected_trash_generation)?)
+        .await?;
+    let _ = app.emit("kuu://trash-changed", ());
+    Ok(())
+}
+#[tauri::command]
+pub async fn empty_trash(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    items: Vec<TrashItem>,
+) -> Result<usize, String> {
+    let n = state.db.purge(items, false).await?;
+    let _ = app.emit("kuu://trash-changed", ());
+    Ok(n)
+}
+#[tauri::command]
+pub async fn purge_article(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    item: TrashItem,
+) -> Result<usize, String> {
+    empty_trash(app, state, vec![item]).await
 }
 
 #[tauri::command]
@@ -186,23 +263,42 @@ pub async fn list_highlights(
 
 #[tauri::command]
 pub async fn create_highlight(
+    expected_trash_generation: String,
     state: State<'_, AppState>,
     input: CreateHighlightInput,
 ) -> Result<HighlightItem, String> {
-    state.db.create_highlight(input).await
+    state
+        .db
+        .create_highlight(parse(&expected_trash_generation)?, input)
+        .await
 }
 
 #[tauri::command]
 pub async fn update_highlight(
+    expected_trash_generation: String,
     state: State<'_, AppState>,
     input: UpdateHighlightInput,
 ) -> Result<HighlightItem, String> {
-    state.db.update_highlight(input).await
+    state
+        .db
+        .update_highlight(parse(&expected_trash_generation)?, input)
+        .await
 }
 
 #[tauri::command]
-pub async fn delete_highlight(state: State<'_, AppState>, id: String) -> Result<bool, String> {
-    state.db.delete_highlight(id).await
+pub async fn delete_highlight(
+    expected_trash_generation: String,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    match state
+        .db
+        .delete_highlight(parse(&expected_trash_generation)?, id)
+        .await?
+    {
+        true => Ok(true),
+        false => Err("NotFound".into()),
+    }
 }
 
 #[tauri::command]
@@ -339,25 +435,35 @@ pub async fn refresh_all_feeds(
 
 #[tauri::command]
 pub async fn fetch_article_full_text(
+    expected_trash_generation: String,
     state: State<'_, AppState>,
     id: String,
     expected_content_revision: i64,
 ) -> Result<FullTextFetchResult, String> {
     state
         .rss
-        .fetch_article_full_text(id, expected_content_revision)
+        .fetch_article_full_text(
+            parse(&expected_trash_generation)?,
+            id,
+            expected_content_revision,
+        )
         .await
 }
 
 #[tauri::command]
 pub async fn fetch_article_full_text_auto(
+    expected_trash_generation: String,
     state: State<'_, AppState>,
     id: String,
     expected_content_revision: i64,
 ) -> Result<FullTextFetchResult, String> {
     state
         .rss
-        .fetch_article_full_text_auto_for_reader(id, expected_content_revision)
+        .fetch_article_full_text_auto_for_reader(
+            parse(&expected_trash_generation)?,
+            id,
+            expected_content_revision,
+        )
         .await
 }
 
@@ -411,4 +517,53 @@ mod tests {
             );
         }
     }
+}
+
+#[tauri::command]
+pub async fn export_article_markdown(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    expected_trash_generation: String,
+    content_revision: i64,
+) -> Result<Artifact, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let db = state.db.clone();
+    let g = parse(&expected_trash_generation)?;
+    tokio::task::spawn_blocking(move || {
+        export::markdown(&db, &dir, &id, g, content_revision).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+pub async fn reveal_export_artifact(artifact_id: String) -> Result<(), String> {
+    let target = export::resolve(&artifact_id).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if tokio::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(&target)
+        .status()
+        .await
+        .map_err(|e| e.to_string())?
+        .success()
+    {
+        return Ok(());
+    }
+    let _ = target;
+    Err("无法在访达中定位文件".into())
+}
+
+#[tauri::command]
+pub async fn create_local_backup(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Artifact, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::db::backup::backup(&db, &dir).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

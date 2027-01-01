@@ -143,6 +143,20 @@ pub fn run() {
                         Some(handle_for_init.clone()),
                     );
                     rss_service.spawn_scheduler();
+                    let maintenance = db_for_init.clone();
+                    let notify = handle_for_init.clone();
+                    tokio::spawn(async move {
+                        loop {
+                            match maintenance.cleanup_trash().await {
+                                Ok(n) if n > 0 => {
+                                    let _ = notify.emit("kuu://trash-changed", ());
+                                }
+                                Err(e) => eprintln!("[kuu] 回收站清理失败 {e}"),
+                                _ => {}
+                            }
+                            tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+                        }
+                    });
 
                     let (ingest_status, ingest_token) = match start_ingest_server(
                         db_for_init,
@@ -235,6 +249,15 @@ pub fn run() {
             commands::create_clip,
             commands::update_article,
             commands::delete_article,
+            commands::delete_preview,
+            commands::create_local_backup,
+            commands::export_article_markdown,
+            commands::reveal_export_artifact,
+            commands::list_trashed_articles,
+            commands::restore_article,
+            commands::empty_trash,
+            commands::purge_article,
+            commands::get_article_metadata,
             commands::list_highlights,
             commands::create_highlight,
             commands::update_highlight,

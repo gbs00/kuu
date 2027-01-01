@@ -1,3 +1,4 @@
+import { trimNote } from "../lib/articleDisplay";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowUpRight, Search, Trash2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -10,6 +11,7 @@ import {
 
 export interface HighlightDraftState {
   highlight: HighlightItem;
+  session?: string;
   draftNote: string;
   revision: number;
 }
@@ -20,6 +22,7 @@ type DraftUpdater =
   | ((prev: HighlightDraftState | null) => HighlightDraftState | null);
 
 interface HighlightsViewProps {
+  lockedArticle?: string | null;
   onJumpToArticle: (articleId: string, paragraphIndex: number) => void;
   onHighlightDeleted?: (id: string, articleId: string) => void;
   onHighlightUpdated?: (item: HighlightItem) => void;
@@ -43,6 +46,7 @@ const COLOR_OPTIONS: Array<{ key: HighlightColor | "all"; label: string }> = [
 ];
 
 export function HighlightsView({
+  lockedArticle,
   onJumpToArticle,
   onHighlightDeleted,
   onHighlightUpdated,
@@ -102,6 +106,7 @@ export function HighlightsView({
   const editingHighlightRef = useRef<HighlightItem | null>(editingHighlight);
   const pendingSwitchTargetRef = useRef<HighlightItem | null>(null);
   const draftNoteRef = useRef(draftNote);
+  const draftSession = useRef(initialDraft?.session ?? crypto.randomUUID());
   const draftRevisionRef = useRef<number>(initialDraft?.revision ?? 0);
   const editingId = editingHighlight?.id ?? null;
   itemsRef.current = items;
@@ -191,6 +196,8 @@ export function HighlightsView({
       if (event.type === "error") {
         localSaveQueryEpochRef.current.delete(event.id);
         localDeleteQueryEpochRef.current.delete(event.id);
+        if (/NotFound|StaleGeneration|ArticleUnavailable/.test(event.message))
+          void fetchPageRef.current(0, false);
         // If parent App owns coordinator errors via externalError channel, don't duplicate into local actionError
         if (!onDismissExternalErrorRef.current) {
           busyNoticeHighlightIdRef.current = null;
@@ -206,11 +213,15 @@ export function HighlightsView({
         localSaveQueryEpochRef.current.delete(id);
 
         // Immediately sync committed highlight into loaded list BEFORE any async resync
-        const syncedItems = itemsRef.current.map((h) => (h.id === id ? item : h));
+        const syncedItems = itemsRef.current.map((h) =>
+          h.id === id && h.trashGeneration === item.trashGeneration ? item : h
+        );
         itemsRef.current = syncedItems;
         setItems(syncedItems);
 
-        const isEditingThis = editingHighlightRef.current?.id === id;
+        const isEditingThis =
+          editingHighlightRef.current?.id === id &&
+          editingHighlightRef.current.trashGeneration === item.trashGeneration;
         const hasActiveSearch = searchRef.current.trim().length > 0;
         const queryChanged = queryAtStart !== undefined && queryAtStart !== queryEpochRef.current;
         const isCrossMountOrExternal = queryAtStart === undefined;
@@ -225,30 +236,22 @@ export function HighlightsView({
               prev && prev.highlight.id === id ? { ...prev, highlight: item } : prev
             );
           } else {
-            const shouldCloseForReader =
-              source === "reader" &&
-              draftRevisionAtSubmit !== undefined &&
-              draftRevisionRef.current === draftRevisionAtSubmit;
             const shouldCloseForHighlights =
               source === "highlights" &&
+              event.session === draftSession.current &&
               draftNoteRef.current === submittedNote &&
               (draftRevisionAtSubmit === undefined ||
                 draftRevisionRef.current === draftRevisionAtSubmit);
 
-            if (shouldCloseForReader || shouldCloseForHighlights) {
+            if (shouldCloseForHighlights && item.note === trimNote(submittedNote)) {
               // Matches submitted revision/text cleanly (handles Rust .trim() consistently)
               editingHighlightRef.current = null;
               pendingSwitchTargetRef.current = null;
               setPendingSwitchTarget(null);
               setEditingHighlight(null);
               onDraftChangeRef.current?.((prev) => {
-                if (!prev || prev.highlight.id !== id) return prev;
-                if (source === "reader") {
-                  return draftRevisionAtSubmit !== undefined &&
-                    prev.revision === draftRevisionAtSubmit
-                    ? null
-                    : { ...prev, highlight: item };
-                }
+                if (!prev || prev.highlight.id !== id || prev.session !== event.session)
+                  return prev;
                 return prev.draftNote === submittedNote &&
                   (draftRevisionAtSubmit === undefined ||
                     prev.revision === draftRevisionAtSubmit)
@@ -283,22 +286,22 @@ export function HighlightsView({
       }
 
       if (event.type === "article-deleted") {
-        const { articleId } = event;
-        if (editingHighlightRef.current?.articleId === articleId) {
+        const { articleId, generation } = event;
+        const removed = (h?: HighlightItem | null) =>
+          h?.articleId === articleId && h.trashGeneration === generation;
+        if (removed(editingHighlightRef.current)) {
           editingHighlightRef.current = null;
           pendingSwitchTargetRef.current = null;
           pendingSearchResyncRef.current = false;
           setPendingSwitchTarget(null);
           setEditingHighlight(null);
-          onDraftChangeRef.current?.((prev) =>
-            prev?.highlight.articleId === articleId ? null : prev
-          );
-        } else if (pendingSwitchTargetRef.current?.articleId === articleId) {
+          onDraftChangeRef.current?.((prev) => (removed(prev?.highlight) ? null : prev));
+        } else if (removed(pendingSwitchTargetRef.current)) {
           pendingSwitchTargetRef.current = null;
           setPendingSwitchTarget(null);
         }
-        if (itemsRef.current.some((h) => h.articleId === articleId)) {
-          const pruned = itemsRef.current.filter((h) => h.articleId !== articleId);
+        if (itemsRef.current.some(removed)) {
+          const pruned = itemsRef.current.filter((h) => !removed(h));
           itemsRef.current = pruned;
           setItems(pruned);
         }
@@ -308,6 +311,11 @@ export function HighlightsView({
 
       if (event.type === "deleted") {
         const { id, deleted } = event;
+        if (
+          editingHighlightRef.current?.id === id &&
+          editingHighlightRef.current.trashGeneration !== event.generation
+        )
+          return;
         const queryAtStart = localDeleteQueryEpochRef.current.get(id);
         localDeleteQueryEpochRef.current.delete(id);
 
@@ -405,6 +413,8 @@ export function HighlightsView({
   }, [hasMore, loading, lastIndex, items.length, fetchPage]);
 
   const activateEditor = (h: HighlightItem) => {
+    if (lockedArticle === h.articleId) return;
+    draftSession.current = crypto.randomUUID();
     const rev = coordinator.nextDraftRevision();
     editingHighlightRef.current = h;
     pendingSwitchTargetRef.current = null;
@@ -414,7 +424,12 @@ export function HighlightsView({
     setActionError(null);
     setEditingHighlight(h);
     setDraftNote(h.note);
-    onDraftChangeRef.current?.({ highlight: h, draftNote: h.note, revision: rev });
+    onDraftChangeRef.current?.({
+      session: draftSession.current,
+      highlight: h,
+      draftNote: h.note,
+      revision: rev,
+    });
     if (pendingSearchResyncRef.current) {
       pendingSearchResyncRef.current = false;
       void fetchPageRef.current(0, false);
@@ -439,6 +454,10 @@ export function HighlightsView({
       setActionError("该高亮正在删除中，无法编辑。");
       return;
     }
+    if (current && coordinator.isDeleting(current.id) && draftNoteRef.current !== current.note) {
+      editorTextareaRef.current?.focus();
+      return;
+    }
     if (current && coordinator.isSaving(current.id)) {
       busyNoticeHighlightIdRef.current = current.id;
       setActionError("当前批注正在保存，请稍候再切换到其他高亮。");
@@ -456,7 +475,8 @@ export function HighlightsView({
 
   const confirmSwitchTarget = () => {
     const current = editingHighlightRef.current;
-    if (current && coordinator.isSaving(current.id)) return;
+    if (current && (current.articleId === lockedArticle || coordinator.isBusy(current.id)))
+      return;
     const target = pendingSwitchTargetRef.current;
     if (!target) return;
     if (coordinator.isBusy(target.id)) {
@@ -469,7 +489,7 @@ export function HighlightsView({
   // Closing the editor NEVER clears shared coordinator locks: per-ID write mutex persists until DB settles
   const closeRowEditor = (onlyIfId?: string) => {
     const current = editingHighlightRef.current;
-    if (!current) return;
+    if (!current || current.articleId === lockedArticle || coordinator.isDeleting(current.id)) return;
     if (onlyIfId !== undefined && current.id !== onlyIfId) return;
     const closingId = current.id;
     editingHighlightRef.current = null;
@@ -487,6 +507,8 @@ export function HighlightsView({
     if (coordinator.isBusy(id)) return;
     const submittedNote = draftNoteRef.current;
     const submittedRevision = draftRevisionRef.current;
+    const origin = editingHighlightRef.current;
+    if (!origin || origin.id !== id) return;
     localSaveQueryEpochRef.current.set(id, queryEpochRef.current);
     pendingSwitchTargetRef.current = null;
     setPendingSwitchTarget(null);
@@ -495,7 +517,10 @@ export function HighlightsView({
 
     try {
       const updated = await coordinator.updateHighlight({ id, note: submittedNote }, "highlights", {
+        session: draftSession.current,
         draftRevisionAtSubmit: submittedRevision,
+        generation: origin.trashGeneration,
+        articleId: origin.articleId,
       });
       onHighlightUpdated?.(updated);
     } catch {
@@ -503,7 +528,7 @@ export function HighlightsView({
     }
   };
 
-  const handleDelete = async (id: string, articleId: string) => {
+  const handleDelete = async (id: string, articleId: string, generation: string) => {
     if (coordinator.isSaving(id)) {
       setActionError("该高亮正在保存批注，请稍候完成后再删除。");
       return;
@@ -513,7 +538,14 @@ export function HighlightsView({
     onDismissExternalErrorRef.current?.();
 
     try {
-      const deleted = await coordinator.deleteHighlight(id, { articleId, source: "highlights" });
+      const deleted = await coordinator.deleteHighlight(id, {
+        articleId,
+        generation,
+        source: "highlights",
+        draft: editingHighlightRef.current?.id === id
+          ? { session: draftSession.current, revision: draftRevisionRef.current, text: draftNoteRef.current }
+          : undefined,
+      });
       if (deleted) {
         onHighlightDeleted?.(id, articleId);
       }
@@ -699,7 +731,7 @@ export function HighlightsView({
                 aria-label="批注内容"
                 className="text-area"
                 rows={3}
-                readOnly={isLockedByExternalSave}
+                readOnly={isLockedByExternalSave || deletingIds.has(editingHighlight.id) || lockedArticle === editingHighlight.articleId}
                 placeholder="记录你的思考、问题或双链线索..."
                 value={draftNote}
                 onChange={(e) => {
@@ -719,6 +751,7 @@ export function HighlightsView({
                   if (editingHighlightRef.current) {
                     onDraftChangeRef.current?.({
                       highlight: editingHighlightRef.current,
+                      session: draftSession.current,
                       draftNote: nextVal,
                       revision: nextRev,
                     });
@@ -782,7 +815,13 @@ export function HighlightsView({
                   disabled={
                     deletingIds.has(editingHighlight.id) || savingIds.has(editingHighlight.id)
                   }
-                  onClick={() => handleDelete(editingHighlight.id, editingHighlight.articleId)}
+                  onClick={() =>
+                    handleDelete(
+                      editingHighlight.id,
+                      editingHighlight.articleId,
+                      editingHighlight.trashGeneration
+                    )
+                  }
                   title="删除当前高亮"
                 >
                   <Trash2 size={13} />
@@ -909,7 +948,7 @@ export function HighlightsView({
                         <button
                           className="icon-btn danger"
                           disabled={deletingIds.has(h.id) || savingIds.has(h.id)}
-                          onClick={() => handleDelete(h.id, h.articleId)}
+                          onClick={() => handleDelete(h.id, h.articleId, h.trashGeneration)}
                           title="删除高亮"
                         >
                           <Trash2 size={13} />

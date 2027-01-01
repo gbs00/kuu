@@ -35,11 +35,21 @@ export function articleDates(item: Pick<ArticleSummary, "clippedAt" | "published
   };
 }
 
+// Match Rust str::trim (Unicode White_Space includes NEL, excludes BOM).
+export function trimNote(text: string): string {
+  return text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
 export function markdownQuote(quote: string, article: ArticleSummary, note?: string) {
   const block = (s: string) => s.replace(/\r\n?|\n/g, "\n> ");
   const title = article.displayTitle.replace(/\s+/g, " ").replace(/[\\[\]]/g, "\\$&");
   const url = publicSource(article.originalUrl);
   const source = url ? "[" + title + "](<" + new URL(url).href + ">)" : title;
-  return "> " + block(quote) + (note?.trim() ? "\n>\n> 批注：" + block(note.trim()) : "") +
-    "\n>\n> — " + source;
+  return (
+    "> " +
+    block(quote) +
+    (note && trimNote(note) ? "\n>\n> 批注：" + block(trimNote(note)) : "") +
+    "\n>\n> — " +
+    source
+  );
 }

@@ -39,12 +39,16 @@ pub const EVENT_WINDOW_SHOWN: &str = "kuu://window-shown";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ArticleEventPayload {
+    #[serde(with = "generation")]
+    pub trash_generation: i64,
     pub article_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ArticleContentUpdatedPayload {
+    #[serde(with = "generation")]
+    pub trash_generation: i64,
     pub article_id: String,
     pub content_revision: i64,
 }
@@ -76,6 +80,10 @@ pub struct MediaAssetRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArticleSummary {
+    #[serde(with = "generation")]
+    pub trash_generation: i64,
+    pub clip_frozen_at: Option<i64>,
+    pub media_pinned_at: Option<i64>,
     pub display_title: String,
     pub display_excerpt: String,
     pub content_revision: i64,
@@ -118,6 +126,8 @@ pub struct ArticleDetail {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArticleMediaResponse {
+    #[serde(with = "generation")]
+    pub trash_generation: i64,
     pub article_id: String,
     pub content_revision: i64,
     pub lead_image_hash: Option<String>,
@@ -183,6 +193,8 @@ pub struct UpdateArticlePatch {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HighlightItem {
+    #[serde(with = "generation")]
+    pub trash_generation: i64,
     pub article_display_title: String,
     #[serde(skip)]
     pub(crate) article_rowid: i64,
@@ -438,7 +450,7 @@ pub fn validate_article_status(status: &str) -> Result<&'static str, String> {
         "inbox" => Ok("inbox"),
         "library" => Ok("library"),
         "archive" => Ok("archive"),
-        "trash" => Ok("trash"),
+
         other => Err(format!("Invalid article status: {other}")),
     }
 }
@@ -462,3 +474,25 @@ pub fn validate_source_type(source_type: &str) -> Result<&'static str, String> {
         other => Err(format!("Invalid source type: {other}")),
     }
 }
+
+pub mod generation {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn parse(s: &str) -> Result<i64, String> {
+        s.parse::<i64>()
+            .ok()
+            .filter(|g| *g >= 0 && g.to_string() == s)
+            .ok_or_else(|| "InvalidGeneration".into())
+    }
+    pub fn serialize<S: Serializer>(v: &i64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+        parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+impl ArticleSummary {
+    pub fn metadata_event(&self) -> serde_json::Value {
+        serde_json::json!({"articleId":self.id,"trashGeneration":self.trash_generation.to_string(),"contentRevision":self.content_revision,"clipFrozenAt":self.clip_frozen_at,"mediaPinnedAt":self.media_pinned_at})
+    }
+}
+pub const EVENT_ARTICLE_METADATA_UPDATED: &str = "kuu://article-metadata-updated";

@@ -32,9 +32,11 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
+import { deletionPrompt } from "./TrashView";
 import { SettingsModal } from "./SettingsModal";
 import { QuickClipModal } from "./QuickClipModal";
 import { articleDates, markdownQuote } from "../lib/articleDisplay";
+import * as readerModule from "./ReaderView";
 import * as articleList from "./ArticleList.js";
 import { App, useReaderSettings } from "../App.js";
 import {
@@ -699,17 +701,20 @@ describe("FeedsPane & feed query contract", () => {
     expect(clip2.preservedUserEdits).toBe(true);
     expect(clip2.article.contentMarkdown).toBe("初版正文内容");
 
-    await platform.createHighlight({
-      articleId: clip2.article.id,
-      color: "amber",
-      quote: "初版正文",
-      prefix: "",
-      suffix: "",
-      paragraphIndex: 0,
-      startOffset: 0,
-      endOffset: 4,
-      expectedContentRevision: 1,
-    });
+    await platform.createHighlight(
+      {
+        articleId: clip2.article.id,
+        color: "amber",
+        quote: "初版正文",
+        prefix: "",
+        suffix: "",
+        paragraphIndex: 0,
+        startOffset: 0,
+        endOffset: 4,
+        expectedContentRevision: 1,
+      },
+      "0"
+    );
     const clip3 = await platform.createClip({
       url: "https://clip-freeze.example.com/post",
       title: "剪存冻结测试",
@@ -719,7 +724,7 @@ describe("FeedsPane & feed query contract", () => {
     expect(clip3.article.contentRevision).toBe(1);
 
     // P2-3: WebMockPlatformAdapter fetchArticleFullText rejects non-RSS & user-edited RSS articles, and refresh returns linkedCount
-    const nonRssFull = await platform.fetchArticleFullText(clip2.article.id, 1);
+    const nonRssFull = await platform.fetchArticleFullText(clip2.article.id, 1, "0");
     expect(nonRssFull.upgraded).toBe(false);
     expect(nonRssFull.reason).toContain("RSS");
 
@@ -727,19 +732,22 @@ describe("FeedsPane & feed query contract", () => {
       await platform.listArticles({ status: "all", feedId: addedB.feed.id })
     ).items[0];
     expect(rssArtB).toBeDefined();
-    // A duplicate does not revoke the RSS upgrade path
+    // An active reclip preserves RSS provenance and freezes the original
     const clippedOverRss = await platform.createClip({
       url: rssArtB.originalUrl,
       title: rssArtB.title,
       contentMarkdown: "用户手动剪存的精简内容",
     });
-    const afterClip = await platform.fetchArticleFullText(
-      rssArtB.id,
-      clippedOverRss.article.contentRevision
-    );
+    await expect(
+      platform.fetchArticleFullText(
+        rssArtB.id,
+        clippedOverRss.article.contentRevision,
+        rssArtB.trashGeneration
+      )
+    ).rejects.toThrow("ArticleFrozen");
     expect(clippedOverRss.article.sourceType).toBe("rss");
     expect(clippedOverRss.article.contentRevision).toBe(1);
-    expect(afterClip.upgraded).toBe(true);
+    expect(clippedOverRss.article.clipFrozenAt).toBeTruthy();
 
     const mockRefreshRes = await platform.refreshFeed(addedB.feed.id);
     expect(mockRefreshRes.linkedCount).toBe(0);
@@ -747,8 +755,8 @@ describe("FeedsPane & feed query contract", () => {
     // Cleanup mock fixtures
     await platform.deleteFeed(addedB.feed.id);
     if (nestedFeed) await platform.deleteFeed(nestedFeed.id);
-    await platform.deleteArticle(clip2.article.id);
-    await platform.deleteArticle(rssArtB.id);
+    await platform.deleteArticle(await platform.deletePreview(clip2.article.id, "0"));
+    await platform.deleteArticle(await platform.deletePreview(rssArtB.id, "0"));
   });
 
   it.each(["selection", "draft"])("App preserves an active %s across ARTICLE_MEDIA_READY and feed refresh", async (mode) => {
@@ -775,6 +783,7 @@ describe("FeedsPane & feed query contract", () => {
 
     const imgUrl = "https://example.com/app-inline.png";
     const art: ArticleDetail = {
+      trashGeneration: "0",
       id: "art-app-1",
       canonicalUrl: "https://example.com/post-1",
       originalUrl: "https://example.com/post-1",
@@ -805,6 +814,7 @@ describe("FeedsPane & feed query contract", () => {
       obsidianSyncedAt: null,
     };
     const hl: HighlightItem = {
+      trashGeneration: "0",
       id: "hl-app-1",
       articleId: "art-app-1",
       articleDisplayTitle: "媒体就绪",
@@ -849,6 +859,7 @@ describe("FeedsPane & feed query contract", () => {
       tokenPreview: "ok",
     });
     const getArticleMediaSpy = vi.spyOn(platform, "getArticleMedia").mockResolvedValue({
+      trashGeneration: "0",
       articleId: "art-app-1",
       contentRevision: 1,
       leadImageHash: "d".repeat(64),
@@ -1066,7 +1077,39 @@ describe("FeedsPane & feed query contract", () => {
     expect(container.textContent).toContain("超过 2 MiB 上限");
   });
 
-  it("App handles ARTICLE_CONTENT_UPDATED immediately when idle, defers while editing note draft, and skips list reload on 304 FEED_REFRESHED (P1-5/P2-2)", async () => {
+  it.each([
+    "pending",
+    "external-delete",
+    "save-then-delete",
+    "discard-success",
+    "discard-failure",
+    "focus",
+    "list-change",
+    "write-stale",
+    "missing",
+    "not-found",
+    "late-star",
+    "nav",
+    "reselect",
+    "sync",
+    "retry",
+    "media-draft",
+    "empty-deleted",
+    "empty-draft",
+    "empty-restored",
+    "late-editor",
+    "mixed-generation",
+    "mixed-exhausted",
+    "delete-unmarked-clip",
+    "delete-A-load-B",
+    "delete-reader",
+    "delete-list",
+    "jump-delete",
+    "dual-blocked",
+    "escape",
+    "save-cancel",
+    "webmock-missing",
+  ])("App protects drafts across revisions, 304 and lifecycle changes (%s)", async (scenario) => {
     (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = MockResizeObserver;
     const origGetRect = Range.prototype.getBoundingClientRect;
     Range.prototype.getBoundingClientRect = () =>
@@ -1083,9 +1126,20 @@ describe("FeedsPane & feed query contract", () => {
       }) as DOMRect;
     (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
 
+    const web = scenario === "webmock-missing" ? createWebMockPlatformAdapter() : null;
+    const articleId = web
+      ? (
+          await web.createClip({
+            url: "https://example.com/upgrade-1",
+            title: "后台全文升级文章",
+            contentMarkdown: "第 1 版正文内容：包含关键批注锚点。",
+          })
+        ).article.id
+      : "art-upgrade-1";
     let currentRev = 1;
     const makeVersionedArticle = (rev: number): ArticleDetail => ({
-      id: "art-upgrade-1",
+      trashGeneration: "0",
+      id: articleId,
       canonicalUrl: "https://example.com/upgrade-1",
       originalUrl: "https://example.com/upgrade-1",
       title: "后台全文升级文章",
@@ -1115,8 +1169,9 @@ describe("FeedsPane & feed query contract", () => {
       obsidianSyncedAt: null,
     });
     const hl: HighlightItem = {
+      trashGeneration: "0",
       id: "hl-upg-1",
-      articleId: "art-upgrade-1",
+      articleId,
       articleDisplayTitle: "后台全文升级文章",
       color: "amber",
       quote: "关键批注锚点",
@@ -1132,6 +1187,10 @@ describe("FeedsPane & feed query contract", () => {
       updatedAt: 1000,
     };
 
+    if (web) {
+      const created = await web.createHighlight({ ...hl, expectedContentRevision: 1 }, "0");
+      hl.id = created.id;
+    }
     const listArticlesSpy = vi.spyOn(platform, "listArticles").mockResolvedValue({
       items: [makeVersionedArticle(1)],
       nextCursor: null,
@@ -1160,27 +1219,429 @@ describe("FeedsPane & feed query contract", () => {
       tokenPreview: "ok",
     });
 
+    const buttons = (text: string) =>
+      Array.from(container.querySelectorAll("button")).find(
+        (btn) => btn.textContent?.trim() === text
+      )!;
+    const click = async (text: string) =>
+      act(async () => {
+        buttons(text).click();
+        await vi.advanceTimersByTimeAsync(10);
+      });
+    const kept = () =>
+      Array.from(
+        container.querySelectorAll<HTMLTextAreaElement>(".lifecycle-message textarea"),
+        (t) => t.value
+      );
+    let release!: (a: ArticleDetail) => void;
+    const changes = vi.fn();
+    let reload!: () => void;
+    const editing = vi.fn();
+    if (scenario === "escape" || scenario === "late-editor") {
+      const ActualReader = readerModule.ReaderView;
+      vi.spyOn(readerModule, "ReaderView").mockImplementation((props) => {
+        reload = props.onSyncLatestArticle!;
+        return (
+          <ActualReader
+            {...props}
+            onEditingDraftChange={(active) => {
+              editing(active);
+              props.onEditingDraftChange?.(active);
+            }}
+            onReaderDraft={(...args) => {
+              changes(...args);
+              props.onReaderDraft?.(...args);
+            }}
+          />
+        );
+      });
+    }
+    const emptyPage = { items: [], totalCount: 0, hasMore: false, elapsedMs: 0 };
+    if (scenario === "delete-unmarked-clip") {
+      const clip = { ...makeVersionedArticle(1), sourceType: "clip" as const, highlightCount: 0 };
+      listArticlesSpy.mockResolvedValue({
+        items: [clip], totalCount: 1, nextCursor: null, nextOffset: null, elapsedMs: 0,
+      });
+      getArticleSpy.mockResolvedValue(clip);
+      vi.spyOn(platform, "getMetadata").mockResolvedValue(clip);
+      vi.mocked(platform.listHighlights).mockResolvedValue(emptyPage);
+    }
+    let finishEmpty!: () => void;
+    if (scenario === "empty-deleted" || scenario === "empty-draft") {
+      const readEmpty = () =>
+        new Promise<typeof emptyPage>((resolve) => {
+          finishEmpty = () => resolve(emptyPage);
+        });
+      const pages = vi.mocked(platform.listHighlights);
+      if (scenario === "empty-draft")
+        pages.mockResolvedValueOnce({ ...emptyPage, items: [hl], totalCount: 1 });
+      pages.mockImplementationOnce(readEmpty);
+    }
+    const mixed =
+      scenario === "mixed-generation" ||
+      scenario === "mixed-exhausted" ||
+      scenario === "empty-restored";
+    if (mixed) {
+      const next = { ...makeVersionedArticle(2), trashGeneration: "1" };
+      vi.mocked(platform.listHighlights).mockResolvedValue({
+        items: [{ ...hl, trashGeneration: "1" }],
+        totalCount: 1,
+        hasMore: false,
+        elapsedMs: 0,
+      });
+      if (scenario === "empty-restored") {
+        vi.mocked(platform.listHighlights).mockResolvedValueOnce(emptyPage);
+        vi.spyOn(platform, "getMetadata").mockResolvedValue(next);
+      }
+      if (scenario !== "mixed-exhausted") {
+        getArticleSpy.mockResolvedValueOnce(makeVersionedArticle(1)).mockResolvedValue(next);
+      }
+      listArticlesSpy.mockResolvedValue({
+        items: [next],
+        totalCount: 1,
+        nextCursor: null,
+        nextOffset: null,
+        elapsedMs: 0,
+      });
+    }
+    if (scenario === "delete-A-load-B")
+      vi.spyOn(articleList, "ArticleList").mockImplementation(({ onSelect }) => (
+        <button onClick={() => onSelect("B")}>选择文章 B</button>
+      ));
+    if (scenario === "reselect")
+      vi.spyOn(articleList, "ArticleList").mockImplementation(({ items, onSelect }) => (
+        <button onClick={() => onSelect(items[0].id)}>重选</button>
+      ));
+    if (scenario === "late-star")
+      vi.spyOn(articleList, "ArticleList").mockImplementation(({ items }) => (
+        <output data-testid="protection">
+          {items[0]?.clipFrozenAt}/{items[0]?.mediaPinnedAt}
+        </output>
+      ));
+    if (scenario === "nav" || scenario === "reselect")
+      getArticleSpy.mockImplementationOnce(
+        () =>
+          new Promise<ArticleDetail>((r) => {
+            release = r;
+          })
+      );
     try {
       vi.useFakeTimers();
-
       act(() => {
         root.render(<App />);
       });
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(20);
+        await vi.advanceTimersByTimeAsync(40);
       });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(20);
-      });
-
+      if (scenario === "empty-deleted" || scenario === "empty-draft") {
+        if (scenario === "empty-draft") {
+          currentRev = 2;
+          await act(async () => {
+            emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, { articleId, contentRevision: 2 });
+            await vi.advanceTimersByTimeAsync(30);
+          });
+          act(() => container.querySelector<HTMLElement>(".margin-card")!.click());
+          const field = container.querySelector<HTMLTextAreaElement>(".modal-card textarea")!;
+          act(() => {
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+              field,
+              "软删前未保存的批注"
+            );
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+          });
+        }
+        // G0 detail is already in hand. Another instance trashes the parent
+        // before listHighlights returns its now-empty page.
+        expect(finishEmpty).toBeTypeOf("function");
+        expect(getArticleSpy).toHaveBeenCalledWith(articleId);
+        const metadata = vi.spyOn(platform, "getMetadata").mockResolvedValue(null);
+        getArticleSpy.mockResolvedValue(null);
+        listArticlesSpy.mockClear().mockResolvedValue({
+          items: [],
+          totalCount: 0,
+          nextCursor: null,
+          nextOffset: null,
+          elapsedMs: 0,
+        });
+        listFeedsSpy.mockClear();
+        getRssStatsSpy.mockClear();
+        await act(async () => {
+          finishEmpty();
+          await vi.advanceTimersByTimeAsync(40);
+        });
+        expect(metadata).toHaveBeenCalledWith(articleId);
+        expect(listArticlesSpy).toHaveBeenCalled();
+        expect(listFeedsSpy).toHaveBeenCalled();
+        expect(getRssStatsSpy).toHaveBeenCalled();
+        expect(container.querySelector(".kuu-prose")).toBeNull();
+        expect(container.querySelector(".modal-card textarea")).toBeNull();
+        expect(kept()).toEqual(scenario === "empty-draft" ? ["软删前未保存的批注"] : []);
+        return;
+      }
+      if (mixed) {
+        expect(listArticlesSpy.mock.calls.length).toBeGreaterThan(1);
+        expect(getRssStatsSpy.mock.calls.length).toBeGreaterThan(1);
+        if (scenario === "mixed-exhausted") {
+          expect(getArticleSpy).toHaveBeenCalledTimes(4);
+          expect(container.textContent).toContain("文章状态同步冲突");
+        } else {
+          expect(getArticleSpy).toHaveBeenCalledTimes(2);
+          expect(container.textContent).toContain("第 2 版正文内容");
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(40);
+          });
+          expect(container.querySelector(".margin-card")).not.toBeNull();
+        }
+        return;
+      }
       expect(getArticleSpy).toHaveBeenCalledTimes(1);
+      if (scenario === "nav" || scenario === "reselect") {
+        await click(scenario === "nav" ? "文库" : "重选");
+        expect(getArticleSpy).toHaveBeenCalledTimes(2);
+        await act(async () => release(makeVersionedArticle(2)));
+        expect(container.textContent).toContain("第 1 版正文内容");
+        return;
+      }
       expect(container.textContent).toContain("第 1 版正文内容");
+      if (scenario === "late-editor") {
+        // The parent stays active at G0/rev 1. Only H was deleted elsewhere.
+        const parent = { ...makeVersionedArticle(1), highlightCount: 0 };
+        let finishMeta!: () => void;
+        const meta = vi
+          .spyOn(platform, "getMetadata")
+          .mockResolvedValue(parent)
+          .mockImplementationOnce(
+            () =>
+              new Promise((resolve) => {
+                finishMeta = () => resolve(parent);
+              })
+          );
+        vi.mocked(platform.listHighlights).mockResolvedValue(emptyPage);
+        await act(async () => {
+          reload();
+          await vi.advanceTimersByTimeAsync(40);
+        });
+        expect(meta).toHaveBeenCalledWith(articleId);
+        expect(getArticleSpy).toHaveBeenCalledTimes(2);
+        act(() => container.querySelector<HTMLElement>(".margin-card")!.click());
+        const field = container.querySelector<HTMLTextAreaElement>(".modal-card textarea")!;
+        const note = "元数据复核期间输入的批注";
+        act(() => {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+            field,
+            note
+          );
+          field.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        expect(editing).toHaveBeenLastCalledWith(true);
+        expect(kept()).toEqual([]);
+        getArticleSpy.mockResolvedValue(parent);
+        await act(async () => {
+          finishMeta();
+          await vi.advanceTimersByTimeAsync(40);
+        });
+        expect(kept()).toEqual([note]);
+        expect(editing).toHaveBeenLastCalledWith(false);
+        expect(container.textContent).toContain("第 1 版正文内容");
+        expect(container.querySelector(".margin-card")).toBeNull();
+        expect(container.querySelector(".modal-card textarea")).toBeNull();
+        changes.mockClear();
+        act(() => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        });
+        expect(changes).not.toHaveBeenCalled();
+        expect(kept()).toEqual([note]);
+        return;
+      }
+      if (scenario === "delete-unmarked-clip" || scenario === "delete-A-load-B") {
+        const preview = {
+          id: articleId,
+          trashGeneration: "0",
+          title: "A",
+          site: null,
+          trashedAt: null,
+          highlights: scenario === "delete-unmarked-clip" ? 0 : 1,
+          notes: scenario === "delete-unmarked-clip" ? 0 : 1,
+          subscribed: false,
+          confirmation: "A",
+        };
+        vi.spyOn(platform, "deletePreview").mockResolvedValue(preview);
+        let finish!: () => void;
+        vi.spyOn(platform, "deleteArticle").mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              finish = () => resolve({ ...preview, trashedAt: 1, trashGeneration: "1" });
+            })
+        );
+        await act(async () =>
+          container.querySelector<HTMLButtonElement>('[title="移入回收站"]')!.click()
+        );
+        expect(container.querySelector('[role="dialog"] p')?.textContent).toBe("确定删除这篇文章吗？");
+        expect(platform.deleteArticle).not.toHaveBeenCalled();
+        if (scenario === "delete-unmarked-clip") {
+          await click("取消");
+          expect(platform.deleteArticle).not.toHaveBeenCalled();
+          expect(container.querySelector(".kuu-prose")).not.toBeNull();
+          return;
+        }
+        await click("移入回收站");
+        const b = { ...makeVersionedArticle(1), id: "B", contentMarkdown: "这是 B 的正文" };
+        getArticleSpy.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              release = resolve;
+            })
+        );
+        vi.spyOn(platform, "getMetadata").mockResolvedValue(b);
+        vi.mocked(platform.listHighlights).mockResolvedValue({
+          items: [],
+          hasMore: false,
+          totalCount: 0,
+          elapsedMs: 0,
+        });
+        listArticlesSpy.mockResolvedValue({
+          items: [b],
+          totalCount: 1,
+          nextCursor: null,
+          nextOffset: null,
+          elapsedMs: 0,
+        });
+        await click("选择文章 B");
+        expect(getArticleSpy).toHaveBeenLastCalledWith("B");
+        await act(async () => finish());
+        await act(async () => release(b));
+        expect(container.querySelector(".kuu-prose")?.textContent).toContain("这是 B 的正文");
+        return;
+      }
+      if (scenario === "late-star") {
+        vi.spyOn(platform, "getMetadata").mockResolvedValue(makeVersionedArticle(1));
+        vi.spyOn(platform, "updateArticle").mockImplementationOnce(
+          () =>
+            new Promise<ArticleDetail>((r) => {
+              release = r;
+            })
+        );
+        act(() => container.querySelector<HTMLButtonElement>('[title="星标"]')!.click());
+        const body = container.querySelector(".kuu-prose")?.firstChild;
+        expect(container.querySelector('[title="已有高亮，已保留原文"]')).not.toBeNull();
+        await act(async () =>
+          emitTauriEvent(KUU_EVENTS.ARTICLE_METADATA_UPDATED, {
+            articleId: hl.articleId,
+            trashGeneration: "0",
+            clipFrozenAt: 42,
+            mediaPinnedAt: 41,
+          })
+        );
+        await act(async () =>
+          release({
+            ...makeVersionedArticle(1),
+            isStarred: true,
+            clipFrozenAt: null,
+            mediaPinnedAt: null,
+          })
+        );
+        expect(container.querySelector('[title="已有高亮，已保留原文"]')).toBeNull();
+        expect(container.querySelector(".kuu-prose")?.firstChild).toBe(body);
+        expect(container.querySelector('[data-testid="protection"]')?.textContent).toBe("42/41");
+        return;
+      }
+      let mediaReady!: () => void;
+      if (scenario === "sync" || scenario === "media-draft" || scenario === "retry") {
+        currentRev = 2;
+        if (scenario === "retry") {
+          getArticleSpy.mockRejectedValueOnce(Error("offline"));
+          await act(async () =>
+            emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
+              articleId: hl.articleId,
+              contentRevision: 2,
+            })
+          );
+          getArticleSpy.mockImplementationOnce(
+            () =>
+              new Promise<ArticleDetail>((r) => {
+                release = r;
+              })
+          );
+          await click("重新加载");
+        } else if (scenario === "sync") {
+          vi.spyOn(platform, "createHighlight").mockRejectedValueOnce(
+            Error("文章正文已更新，请重新划词后创建高亮")
+          );
+          const block = container.querySelector('.kuu-prose [data-p-idx="0"]')!;
+          const range = document.createRange();
+          range.setStart(block.firstChild!, 0);
+          range.setEnd(block.firstChild!, 3);
+          window.getSelection()!.removeAllRanges();
+          window.getSelection()!.addRange(range);
+          act(() => {
+            block.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+          });
+          await act(async () =>
+            container.querySelector<HTMLButtonElement>(".selection-popover .swatch-amber")!.click()
+          );
+          act(() => {
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          });
+          getArticleSpy.mockImplementationOnce(
+            () =>
+              new Promise<ArticleDetail>((r) => {
+                release = r;
+              })
+          );
+          await click("同步最新正文");
+        } else {
+          vi.spyOn(platform, "getArticleMedia").mockImplementationOnce(
+            () =>
+              new Promise((r) => {
+                mediaReady = () =>
+                  r({
+                    articleId: hl.articleId,
+                    trashGeneration: "0",
+                    contentRevision: 2,
+                    mediaMap: {},
+                    leadImageHash: null,
+                  });
+              })
+          );
+          await act(async () =>
+            emitTauriEvent(KUU_EVENTS.ARTICLE_MEDIA_READY, {
+              articleId: hl.articleId,
+              trashGeneration: "0",
+            })
+          );
+        }
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30);
+        });
+        const p = container.querySelector(".kuu-prose")?.firstChild;
+        act(() => container.querySelector<HTMLElement>(".margin-card")!.click());
+        const text = container.querySelector<HTMLTextAreaElement>(".modal-card textarea")!;
+        act(() => {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(
+            text,
+            "新草稿"
+          );
+          text.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        if (scenario === "media-draft") await click("取消");
+        await act(async () => {
+          if (scenario !== "media-draft") release(makeVersionedArticle(2));
+          else mediaReady();
+        });
+        expect(container.querySelector(".kuu-prose")?.firstChild).toBe(p);
+        expect(container.textContent).toContain("完整正文已就绪");
+        if (scenario !== "media-draft")
+          expect(container.querySelector<HTMLTextAreaElement>(".modal-card textarea")?.value).toBe(
+            "新草稿"
+          );
+        return;
+      }
 
       // 1. Background image-less full-text upgrade (rev 1 -> 2) while NO note editor is open -> auto-reloads immediately!
       currentRev = 2;
       await act(async () => {
         emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
-          articleId: "art-upgrade-1",
+          articleId,
           contentRevision: 2,
         });
         await Promise.resolve();
@@ -1209,10 +1670,364 @@ describe("FeedsPane & feed query contract", () => {
         textarea.dispatchEvent(new Event("input", { bubbles: true }));
       });
 
+      expect(container.textContent).toContain("回收站");
+      const move = () =>
+        act(async () =>
+          container.querySelector<HTMLButtonElement>('[title="移入回收站"]')!.click()
+        );
+      const type = (el: HTMLTextAreaElement, text: string) =>
+        act(() => {
+          nativeSetter.call(el, text);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      if (web) {
+        expect(await web.deleteHighlight(hl.id, "0")).toBe(true);
+        vi.spyOn(platform, "updateHighlight").mockImplementation(web.updateHighlight.bind(web));
+        vi.mocked(platform.listHighlights).mockImplementation(web.listHighlights.bind(web));
+        await click("保存批注");
+        expect(kept()).toContain("升级期间正在编辑的草稿");
+        expect(container.querySelector(".modal-card textarea")).toBeNull();
+        await expect(web.updateHighlight({ id: hl.id, note: "重试" }, "0")).rejects.toThrow(
+          "NotFound"
+        );
+        return;
+      }
+      if (scenario === "escape") {
+        const snapshot = changes.mock.calls.slice();
+        expect(snapshot.at(-1)?.[2]).toBe(textarea.value);
+        let releasePreview!: () => void;
+        const preview = vi.spyOn(platform, "deletePreview").mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              releasePreview = () =>
+                resolve({
+                  id: articleId,
+                  title: "A",
+                  site: null,
+                  trashGeneration: "0",
+                  trashedAt: null,
+                  highlights: 1,
+                  notes: 1,
+                  subscribed: false,
+                  confirmation: "A",
+                });
+            })
+        );
+        const remove = vi.spyOn(platform, "deleteArticle");
+        const escape = async (el: Element) => {
+          const key = new KeyboardEvent("keydown", {
+            key: "Escape",
+            cancelable: true,
+            bubbles: true,
+          });
+          await act(async () => {
+            el.dispatchEvent(key);
+          });
+          expect(key.defaultPrevented).toBe(true);
+          expect(container.querySelector('[role="dialog"]')).toBeNull();
+          expect(container.querySelector(".modal-card textarea")).toBe(textarea);
+          expect(textarea.value).toBe("升级期间正在编辑的草稿");
+          expect(changes.mock.calls).toEqual(snapshot);
+        };
+        await move();
+        await escape(container.querySelector('[role="dialog"] button')!);
+        expect(preview).not.toHaveBeenCalled();
+        await move();
+        await click("放弃并移入");
+        expect(preview).toHaveBeenCalledOnce();
+        await escape(textarea);
+        await act(async () => releasePreview());
+        expect(container.querySelector('[role="dialog"]')).toBeNull();
+        expect(changes.mock.calls).toEqual(snapshot);
+        expect(remove).not.toHaveBeenCalled();
+        return;
+      }
+      const delayedDelete = async (editor: HTMLTextAreaElement) => {
+        let finish!: () => void;
+        const del = vi.spyOn(platform, "deleteHighlight").mockImplementation(
+          () =>
+            new Promise((resolve) => {
+              finish = () => resolve(true);
+            })
+        );
+        await click("删除高亮");
+        expect(del).toHaveBeenCalledWith(hl.id, "0");
+        expect(editor.readOnly).toBe(true);
+        type(editor, "单条删除确认后才到的输入");
+        await act(async () => finish());
+        expect(kept()).toContain("单条删除确认后才到的输入");
+      };
+      if (scenario === "delete-reader") {
+        await delayedDelete(textarea);
+        expect(kept()).not.toContain("升级期间正在编辑的草稿");
+        return;
+      }
+      if (scenario === "focus" || scenario === "write-stale" || scenario === "list-change") {
+        const next = { ...makeVersionedArticle(3), trashGeneration: "1" };
+        getArticleSpy.mockResolvedValue(next);
+        vi.mocked(platform.listHighlights).mockResolvedValue({
+          items: [{ ...hl, trashGeneration: "1" }],
+          totalCount: 1,
+          hasMore: false,
+          elapsedMs: 0,
+        });
+        listArticlesSpy.mockResolvedValue({
+          items: [next],
+          nextCursor: null,
+          nextOffset: null,
+          totalCount: 1,
+          elapsedMs: 0,
+        });
+        if (scenario === "focus") {
+          vi.spyOn(platform, "getMetadata").mockResolvedValue(next);
+          listArticlesSpy.mockClear();
+          listFeedsSpy.mockClear();
+          getRssStatsSpy.mockClear();
+          await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+          });
+          expect(listArticlesSpy).toHaveBeenCalledOnce();
+          expect(listFeedsSpy).toHaveBeenCalledOnce();
+          expect(getRssStatsSpy).toHaveBeenCalledOnce();
+        } else if (scenario === "list-change") {
+          await click("文库");
+        } else {
+          vi.spyOn(platform, "updateHighlight").mockRejectedValueOnce(Error("StaleGeneration"));
+          await click("保存批注");
+        }
+        expect(kept()).toContain("升级期间正在编辑的草稿");
+        expect(container.querySelector(".modal-card textarea")).toBeNull();
+        expect(container.textContent).toContain("第 3 版正文内容");
+        getArticleSpy.mockResolvedValue({
+          ...next,
+          contentRevision: 4,
+          contentMarkdown: "还原后新版",
+        });
+        await act(async () =>
+          emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
+            articleId: hl.articleId,
+            trashGeneration: "1",
+            contentRevision: 4,
+          })
+        );
+        expect(container.textContent).toContain("还原后新版");
+        return;
+      }
+      if (
+        ["missing", "not-found", "delete-list", "jump-delete", "dual-blocked"].includes(scenario)
+      ) {
+        const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+        Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+          configurable: true,
+          value: vi.fn(),
+        });
+        const client = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+        Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+          configurable: true,
+          value: 600,
+        });
+        const height = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
+        Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
+          configurable: true,
+          value: 600,
+        });
+        try {
+          await click("高亮与批注");
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(200);
+          });
+          expect(container.textContent).toContain("编辑批注");
+          await click("编辑批注");
+          const other = container.querySelector<HTMLTextAreaElement>(".highlights-view textarea")!;
+          act(() => {
+            nativeSetter.call(other, "  另一个视图的新草稿  ");
+            other.dispatchEvent(new Event("input", { bubbles: true }));
+          });
+          if (scenario === "delete-list") {
+            await delayedDelete(other);
+            expect(kept()).toContain("升级期间正在编辑的草稿");
+            return;
+          }
+          if (scenario === "jump-delete" || scenario === "dual-blocked") {
+            await act(async () =>
+              container.querySelector<HTMLButtonElement>('[title*="跳转查看原文"]')!.click()
+            );
+            await act(async () => {
+              await vi.advanceTimersByTimeAsync(60);
+            });
+            if (scenario === "dual-blocked") {
+              const preview = vi.spyOn(platform, "deletePreview");
+              const remove = vi.spyOn(platform, "deleteArticle");
+              await move();
+              expect(container.textContent).toContain("有多份未保存的批注");
+              expect(preview).not.toHaveBeenCalled();
+              expect(remove).not.toHaveBeenCalled();
+              expect(kept().sort()).toEqual(
+                ["  另一个视图的新草稿  ", "升级期间正在编辑的草稿"].sort()
+              );
+            } else {
+              const del = vi.spyOn(platform, "deleteHighlight").mockResolvedValue(true);
+              expect(kept()).not.toContain("  另一个视图的新草稿  ");
+              await act(async () =>
+                container.querySelector<HTMLButtonElement>('[title="删除高亮与批注"]')!.click()
+              );
+              expect(del).toHaveBeenCalledOnce();
+              expect(kept()).toContain("  另一个视图的新草稿  ");
+            }
+            return;
+          }
+          vi.mocked(platform.listHighlights).mockResolvedValue({
+            items: [],
+            totalCount: 0,
+            hasMore: false,
+            elapsedMs: 0,
+          });
+          getArticleSpy.mockResolvedValue(null);
+          listArticlesSpy.mockResolvedValue({
+            items: [],
+            nextCursor: null,
+            nextOffset: null,
+            totalCount: 0,
+            elapsedMs: 0,
+          });
+          const del = vi.spyOn(platform, "deleteHighlight");
+          if (scenario === "missing") del.mockResolvedValue(false);
+          else del.mockRejectedValue(Error("NotFound"));
+          await click("删除高亮");
+          expect(del).toHaveBeenCalledOnce();
+          expect(kept().sort()).toEqual(
+            ["  另一个视图的新草稿  ", "升级期间正在编辑的草稿"].sort()
+          );
+          expect(container.querySelector(".highlights-view textarea")).toBeNull();
+        } finally {
+          if (scroll) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", scroll);
+          else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+          if (client) Object.defineProperty(HTMLElement.prototype, "clientHeight", client);
+          else Reflect.deleteProperty(HTMLElement.prototype, "clientHeight");
+          if (height) Object.defineProperty(HTMLElement.prototype, "offsetHeight", height);
+          else Reflect.deleteProperty(HTMLElement.prototype, "offsetHeight");
+        }
+        return;
+      }
+      if (scenario.startsWith("discard-")) {
+        const preview = {
+          id: hl.articleId,
+          trashGeneration: "0",
+          title: "文章",
+          site: null,
+          trashedAt: null,
+          highlights: 1,
+          notes: 1,
+          subscribed: true,
+          confirmation: "confirmed",
+        };
+        vi.spyOn(platform, "deletePreview").mockResolvedValue(preview);
+        let finish!: () => void;
+        vi.spyOn(platform, "deleteArticle").mockImplementation(
+          () =>
+            new Promise((resolve, reject) => {
+              finish = () =>
+                scenario === "discard-success"
+                  ? resolve({ ...preview, trashGeneration: "1", trashedAt: 1 })
+                  : reject(Error("offline"));
+            })
+        );
+        await act(async () =>
+          container.querySelector<HTMLButtonElement>('[title="移入回收站"]')!.click()
+        );
+        expect(container.querySelector('[role="dialog"] p')?.textContent).toBe("这篇文章还有未保存的批注。");
+        await click("放弃并移入");
+        expect(container.querySelector('[role="dialog"] p')?.textContent).toBe(
+          "确定删除这篇文章吗？重新获取 RSS 时可能会再次出现。"
+        );
+        await click("移入回收站");
+        expect(textarea.readOnly).toBe(true);
+        // Simulate a late IME change even though normal editing is frozen.
+        act(() => {
+          nativeSetter.call(textarea, "确认后才到达的输入");
+          textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => finish());
+        expect(kept()).toContain("确认后才到达的输入");
+        if (scenario === "discard-failure") expect(textarea.readOnly).toBe(false);
+        return;
+      }
+      if (scenario === "external-delete") {
+        vi.spyOn(platform, "getMetadata").mockResolvedValue(null);
+        listArticlesSpy.mockResolvedValue({
+          items: [],
+          totalCount: 0,
+          elapsedMs: 0,
+          nextCursor: null,
+          nextOffset: null,
+        });
+        await act(async () => {
+          emitTauriEvent(KUU_EVENTS.TRASH_CHANGED, {});
+          await vi.advanceTimersByTimeAsync(10);
+        });
+        expect(
+          container.querySelector<HTMLTextAreaElement>(".lifecycle-message textarea")?.value
+        ).toBe("升级期间正在编辑的草稿");
+        expect(container.querySelector(".kuu-prose")).toBeNull();
+        return;
+      }
+      if (scenario === "save-then-delete" || scenario === "save-cancel") {
+        act(() => {
+          nativeSetter.call(textarea, "  原样草稿  ");
+          textarea.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        const save = vi
+          .spyOn(platform, "updateHighlight")
+          .mockResolvedValue({ ...hl, note: "原样草稿" });
+        vi.spyOn(platform, "deletePreview").mockResolvedValue({
+          id: hl.articleId,
+          trashGeneration: "0",
+          title: "文章",
+          site: null,
+          trashedAt: null,
+          highlights: 1,
+          notes: 1,
+          subscribed: true,
+          confirmation: "expected",
+        });
+        const remove = vi
+          .spyOn(platform, "deleteArticle")
+          .mockRejectedValue(new Error("TrashChanged"));
+        const click = async (text: string) =>
+          act(async () => {
+            Array.from(container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+              .find((x) => x.textContent === text)!
+              .click();
+          });
+        const del = container.querySelector<HTMLButtonElement>('[title="移入回收站"]')!;
+        await act(async () => del.click());
+        await click("保存后移入回收站");
+        await click(scenario === "save-cancel" ? "取消" : "移入回收站");
+        expect(save).toHaveBeenCalledWith({ id: hl.id, note: "  原样草稿  " }, "0");
+        if (scenario === "save-cancel") expect(remove).not.toHaveBeenCalled();
+        else {
+          expect(remove).toHaveBeenCalledOnce();
+          expect(container.textContent).toContain("批注已保存，文章未移入回收站");
+        }
+        expect(container.querySelector(".kuu-prose")).not.toBeNull();
+        await act(async () => del.click());
+        expect(container.textContent).not.toContain("保存后移入回收站");
+        await click("取消");
+        type(textarea, "已有批注");
+        await move();
+        expect(container.textContent).toContain("保存后移入回收站");
+        await click("取消");
+        vi.spyOn(platform, "getMetadata").mockResolvedValue(null);
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+        });
+        expect(kept()).toContain("已有批注");
+        return;
+      }
       currentRev = 3;
       await act(async () => {
         emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
-          articleId: "art-upgrade-1",
+          articleId,
           contentRevision: 3,
         });
         await Promise.resolve();
@@ -1220,11 +2035,25 @@ describe("FeedsPane & feed query contract", () => {
 
       // Still at 2 calls, modal still open with draft intact
       expect(getArticleSpy).toHaveBeenCalledTimes(2);
-      expect(
-        (container.querySelector(".modal-card textarea") as HTMLTextAreaElement)?.value
-      ).toBe("升级期间正在编辑的草稿");
+      expect((container.querySelector(".modal-card textarea") as HTMLTextAreaElement)?.value).toBe(
+        "升级期间正在编辑的草稿"
+      );
 
-      // Closing annotation modal triggers the deferred reload cleanly -> catches up to rev 3!
+      const beforeFreeze = container.querySelector(".kuu-prose")?.firstChild;
+      const metadata = vi
+        .spyOn(platform, "getMetadata")
+        .mockResolvedValue({ ...makeVersionedArticle(3), clipFrozenAt: 42 });
+      await act(async () => {
+        emitTauriEvent(KUU_EVENTS.ARTICLE_METADATA_UPDATED, {
+          articleId: hl.articleId,
+          trashGeneration: "0",
+        });
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(container.querySelector(".kuu-prose")?.firstChild).toBe(beforeFreeze);
+      expect(container.querySelector('[title="尝试从原文网页抓取完整正文"]')).toBeNull();
+      metadata.mockRestore();
+      // Closing an editor keeps the pending revision until explicitly accepted.
       const cancelBtn = Array.from(container.querySelectorAll(".modal-card button")).find(
         (b) => b.textContent?.trim() === "取消"
       ) as HTMLButtonElement;
@@ -1237,6 +2066,13 @@ describe("FeedsPane & feed query contract", () => {
         await vi.advanceTimersByTimeAsync(20);
       });
 
+      expect(getArticleSpy).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        Array.from(container.querySelectorAll("button"))
+          .find((b) => b.textContent?.includes("切换查看"))!
+          .click();
+        await vi.advanceTimersByTimeAsync(10);
+      });
       expect(getArticleSpy).toHaveBeenCalledTimes(3);
       expect(container.textContent).toContain("第 3 版正文内容");
 
@@ -1272,7 +2108,9 @@ describe("FeedsPane & feed query contract", () => {
       expect(container.querySelector(".middle-column-stacked")).not.toBeNull();
       expect(container.querySelector(".middle-column-stacked .feeds-pane")).not.toBeNull();
       expect(container.querySelector(".middle-column-stacked .list-pane.embedded")).not.toBeNull();
-      expect(container.querySelector('[data-testid="subscribed-dedup-count"]')?.textContent).toBe("7");
+      expect(container.querySelector('[data-testid="subscribed-dedup-count"]')?.textContent).toBe(
+        "7"
+      );
     } finally {
       if (origGetRect) {
         Range.prototype.getBoundingClientRect = origGetRect;
@@ -1288,6 +2126,7 @@ describe("FeedsPane & feed query contract", () => {
     (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
 
     const makeArt = (rev: number, body: string): ArticleDetail => ({
+      trashGeneration: "0",
       id: "art-race-1",
       canonicalUrl: "https://example.com/race-1",
       originalUrl: "https://example.com/race-1",
@@ -1330,6 +2169,7 @@ describe("FeedsPane & feed query contract", () => {
       .mockResolvedValueOnce(makeArt(1, "旧版摘要 Rev1"))
       .mockResolvedValueOnce(makeArt(2, "新版全文 Rev2 已自动追齐"));
 
+    vi.spyOn(platform, "getMetadata").mockResolvedValue(makeArt(2, "新版全文 Rev2 已自动追齐"));
     let resolveFirstHighlights!: () => void;
     const listHighlightsSpy = vi
       .spyOn(platform, "listHighlights")
@@ -1395,6 +2235,7 @@ describe("FeedsPane & feed query contract", () => {
     (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
 
     const initialArt: ArticleDetail = {
+      trashGeneration: "0",
       id: "art-existing-1",
       canonicalUrl: "https://example.com/e1",
       originalUrl: "https://example.com/e1",
@@ -1444,6 +2285,7 @@ describe("FeedsPane & feed query contract", () => {
       elapsedMs: 1.0,
     }));
     vi.spyOn(platform, "getArticle").mockResolvedValue(initialArt);
+    vi.spyOn(platform, "getMetadata").mockResolvedValue(initialArt);
     vi.spyOn(platform, "listHighlights").mockResolvedValue({
       items: [],
       totalCount: 0,
@@ -1517,6 +2359,7 @@ describe("FeedsPane & feed query contract", () => {
     (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
 
     const all250: ArticleDetail[] = Array.from({ length: 250 }, (_, i) => ({
+      trashGeneration: "0",
       id: `art-pg-${String(i).padStart(3, "0")}`,
       canonicalUrl: `https://example.com/pg/${i}`,
       originalUrl: `https://example.com/pg/${i}`,
@@ -1578,6 +2421,7 @@ describe("FeedsPane & feed query contract", () => {
       };
     });
     vi.spyOn(platform, "getArticle").mockResolvedValue(all250[0]);
+    vi.spyOn(platform, "getMetadata").mockResolvedValue(all250[0]);
     vi.spyOn(platform, "listHighlights").mockResolvedValue({
       items: [],
       totalCount: 0,
@@ -1637,6 +2481,7 @@ describe("FeedsPane & feed query contract", () => {
 
     const total = 1040;
     const all1040: ArticleDetail[] = Array.from({ length: total }, (_, i) => ({
+      trashGeneration: "0",
       id: `art-k-${String(i).padStart(4, "0")}`,
       canonicalUrl: `https://example.com/k/${i}`,
       originalUrl: `https://example.com/k/${i}`,
@@ -1697,6 +2542,7 @@ describe("FeedsPane & feed query contract", () => {
       };
     });
     vi.spyOn(platform, "getArticle").mockResolvedValue(all1040[0]);
+    vi.spyOn(platform, "getMetadata").mockResolvedValue(all1040[0]);
     vi.spyOn(platform, "listHighlights").mockResolvedValue({
       items: [],
       totalCount: 0,
@@ -1771,7 +2617,7 @@ describe("FeedsPane & feed query contract", () => {
     ).items[0];
     expect(rssArt).toBeDefined();
 
-    await platform.updateArticle(rssArt.id, { title: "用户手动修改后的标题" });
+    await platform.updateArticle(rssArt.id, { title: "用户手动修改后的标题" }, "0");
 
     // Normal duplicate re-clip (forceOverwrite !== true) MUST freeze content & preserve user edits
     const reclipped = await platform.createClip({
@@ -1785,10 +2631,9 @@ describe("FeedsPane & feed query contract", () => {
     expect(reclipped.article.contentRevision).toBe(1);
 
     // RSS full-text fetch MUST also reject user-edited article
-    const blockedFullText = await platform.fetchArticleFullText(rssArt.id, 1);
-    expect(blockedFullText.upgraded).toBe(false);
-    expect(blockedFullText.reason).toContain("手动编辑");
-
+    await expect(
+      platform.fetchArticleFullText(rssArt.id, 1, rssArt.trashGeneration)
+    ).rejects.toThrow("ArticleFrozen");
     // 2. Visible-text stripper & joint char+word growth gate mirror Rust db.rs exactly
     const baseMd = "这是一段原始正文摘要，包含核心技术背景说明与关键架构原则，用来验证全文抓取防降级门槛。";
     // Pure image / link-stuffed boilerplate with huge URLs MUST be rejected
@@ -1815,9 +2660,12 @@ describe("FeedsPane & feed query contract", () => {
       sampleFeedMarkdown: punctOld,
       synthesizeFullText: () => punctNew,
     });
-    const punctFeed = await punctMock.addFeed({ url: "https://punct-counterexample.example.com/rss" });
-    const [punct] = (await punctMock.listArticles({ status: "all", feedId: punctFeed.feed.id })).items;
-    const punctUpgradeRes = await punctMock.fetchArticleFullText(punct.id, 1);
+    const punctFeed = await punctMock.addFeed({
+      url: "https://punct-counterexample.example.com/rss",
+    });
+    const [punct] = (await punctMock.listArticles({ status: "all", feedId: punctFeed.feed.id }))
+      .items;
+    const punctUpgradeRes = await punctMock.fetchArticleFullText(punct.id, 1, "0");
     expect(punctUpgradeRes.upgraded).toBe(false);
     expect(punctUpgradeRes.reason).toContain("未比现有正文更完整");
     expect(punctUpgradeRes.article.contentRevision).toBe(1);
@@ -1835,60 +2683,66 @@ describe("FeedsPane & feed query contract", () => {
     ).items[0];
     const longMock = createWebMockPlatformAdapter({ sampleFeedMarkdown: "完整长文正文内容段落说明架构设计与实现细节。".repeat(35) });
     const longFeed = await longMock.addFeed({ url: "https://long.example.com/rss" });
-    const [longRss] = (await longMock.listArticles({ status: "all", feedId: longFeed.feed.id })).items;
-    const rejectedFull = await longMock.fetchArticleFullText(longRss.id, 1);
+    const [longRss] = (await longMock.listArticles({ status: "all", feedId: longFeed.feed.id }))
+      .items;
+    const rejectedFull = await longMock.fetchArticleFullText(longRss.id, 1, "0");
     expect(rejectedFull.upgraded).toBe(false);
     expect(rejectedFull.reason).toContain("未比现有正文更完整");
 
     // Cleanup mock fixtures
     await platform.deleteFeed(feedRes.feed.id);
     await platform.deleteFeed(longFeedRes.feed.id);
-    await platform.deleteArticle(rssArt.id);
-    await platform.deleteArticle(longArt.id);
+    await platform.deleteArticle(await platform.deletePreview(rssArt.id, "0"));
+    await platform.deleteArticle(await platform.deletePreview(longArt.id, "0"));
   });
 
-  it.each(["manual", "background"])("App preserves selection and rev-1 metadata when the %s update event precedes the response", async (mode) => {
-    const manual = mode === "manual";
-    const artV1: ArticleDetail = {
-      id: "art-p1b-race",
-      canonicalUrl: "https://example.com/p1b-race",
-      originalUrl: "https://example.com/p1b-race",
-      title: "异步划词保护测试",
-      displayTitle: "异步划词保护测试",
-      author: "Kuu",
-      siteName: "example.com",
-      publishedAt: "2026-12-27",
-      clippedAt: 2000,
-      updatedAt: 2000,
-      status: "inbox",
-      sourceType: "rss",
-      excerpt: "版本一摘要文本",
-      displayExcerpt: "版本一摘要文本",
-      wordCount: 300,
-      readingTimeMin: 2,
-      tags: [],
-      leadImageHash: null,
-      isStarred: false,
-      scrollProgress: 0,
-      highlightCount: 0,
-      contentMarkdown: "版本一原始正文段落用于测试在途自动重载不打断划词选区。".repeat(manual ? 24 : 12),
-      contentHtml: "",
-      contentRevision: 1,
-      mediaMap: {},
-      obsidianArticlePath: null,
-      obsidianNotesPath: null,
-      obsidianSyncedAt: null,
-    };
-    const artV2: ArticleDetail = {
-      ...artV1,
-      contentRevision: 2,
-      excerpt: "版本二全文摘要",
-      displayExcerpt: "版本二全文摘要",
-      displayTitle: "升级后的展示标题",
-      leadImageHash: "cover-v2",
-      contentMarkdown: "版本二全新完整正文内容，不应强行打断用户正在进行的划词选区。",
-      updatedAt: 3000,
-    };
+  it.each(["manual", "background", "keyboard", "drag", "catch-up"])(
+    "App preserves selection and rev-1 metadata when the %s update event precedes the response",
+    async (mode) => {
+      const manual = mode !== "background";
+      const artV1: ArticleDetail = {
+        trashGeneration: "0",
+        id: "art-p1b-race",
+        canonicalUrl: "https://example.com/p1b-race",
+        originalUrl: "https://example.com/p1b-race",
+        title: "异步划词保护测试",
+        displayTitle: "异步划词保护测试",
+        author: "Kuu",
+        siteName: "example.com",
+        publishedAt: "2026-12-27",
+        clippedAt: 2000,
+        updatedAt: 2000,
+        status: "inbox",
+        sourceType: "rss",
+        excerpt: "版本一摘要文本",
+        displayExcerpt: "版本一摘要文本",
+        wordCount: 300,
+        readingTimeMin: 2,
+        tags: [],
+        leadImageHash: null,
+        isStarred: false,
+        scrollProgress: 0,
+        highlightCount: 0,
+        contentMarkdown: "版本一原始正文段落用于测试在途自动重载不打断划词选区。".repeat(
+          manual ? 24 : 12
+        ),
+        contentHtml: "",
+        contentRevision: 1,
+        mediaMap: {},
+        obsidianArticlePath: null,
+        obsidianNotesPath: null,
+        obsidianSyncedAt: null,
+      };
+      const artV2: ArticleDetail = {
+        ...artV1,
+        contentRevision: 2,
+        excerpt: "版本二全文摘要",
+        displayExcerpt: "版本二全文摘要",
+        displayTitle: "升级后的展示标题",
+        leadImageHash: "cover-v2",
+        contentMarkdown: "版本二全新完整正文内容，不应强行打断用户正在进行的划词选区。",
+        updatedAt: 3000,
+      };
 
     let resolveReloadV2!: (art: ArticleDetail | null) => void;
     let getArticleCall = 0;
@@ -1924,161 +2778,243 @@ describe("FeedsPane & feed query contract", () => {
         toJSON: () => ({}),
       }) as DOMRect;
 
-    vi.spyOn(platform, "listFeeds").mockResolvedValue([]);
-    vi.spyOn(platform, "getRssStats").mockResolvedValue({
-      totalSubscribedArticles: 0,
-      totalRssArticles: 1,
-    });
-    const row = (item: ArticleSummary) =>
-      [item.displayTitle, item.displayExcerpt, item.leadImageHash, item.contentRevision].join("|");
-    vi.spyOn(articleList, "ArticleList").mockImplementation(({ items }) =>
-      <div data-list="current">{items.map(row)}</div>);
-    const visibleRow = () => container.querySelector("[data-list]")?.textContent;
-    const list = vi.spyOn(platform, "listArticles").mockResolvedValue({
-      items: [artV1],
-      nextCursor: null,
-      nextOffset: null,
-      totalCount: 1,
-      elapsedMs: 1,
-    });
-    vi.spyOn(platform, "listHighlights").mockResolvedValue({
-      items: [],
-      totalCount: 0,
-      hasMore: false,
-      elapsedMs: 1,
-    });
-    vi.spyOn(platform, "getArticle").mockImplementation(async (id: string) => {
-      if (id !== artV1.id) return null;
-      getArticleCall += 1;
-      if (getArticleCall === 1) return artV1;
-      if (!manual && getArticleCall === 2) {
-        return new Promise<ArticleDetail | null>((resolve) => {
-          resolveReloadV2 = resolve;
+      vi.spyOn(platform, "listFeeds").mockResolvedValue([]);
+      vi.spyOn(platform, "getRssStats").mockResolvedValue({
+        totalSubscribedArticles: 0,
+        totalRssArticles: 1,
+      });
+      const row = (item: ArticleSummary) =>
+        [item.displayTitle, item.displayExcerpt, item.leadImageHash, item.contentRevision].join(
+          "|"
+        );
+      vi.spyOn(articleList, "ArticleList").mockImplementation(({ items }) => (
+        <div data-list="current">{items.map(row)}</div>
+      ));
+      const visibleRow = () => container.querySelector("[data-list]")?.textContent;
+      const list = vi.spyOn(platform, "listArticles").mockResolvedValue({
+        items: [artV1],
+        nextCursor: null,
+        nextOffset: null,
+        totalCount: 1,
+        elapsedMs: 1,
+      });
+      vi.spyOn(platform, "getMetadata").mockResolvedValue(artV1);
+      vi.spyOn(platform, "listHighlights").mockResolvedValue({
+        items: [],
+        totalCount: 0,
+        hasMore: false,
+        elapsedMs: 1,
+      });
+      vi.spyOn(platform, "getArticle").mockImplementation(async (id: string) => {
+        if (id !== artV1.id) return null;
+        getArticleCall += 1;
+        if (getArticleCall === 1) return artV1;
+        if (!manual && getArticleCall === 2) {
+          return new Promise<ArticleDetail | null>((resolve) => {
+            resolveReloadV2 = resolve;
+          });
+        }
+        return artV2;
+      });
+      vi.spyOn(platform, "updateArticle").mockImplementation(async (_id, patch) => ({
+        ...artV2,
+        isStarred: patch.isStarred ?? artV2.isStarred,
+      }));
+
+      let finishManual!: () => void;
+      const fetchManual = vi.spyOn(platform, "fetchArticleFullText").mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            finishManual = () =>
+              resolve({
+                article: artV2,
+                upgraded: mode !== "catch-up",
+                reason: null,
+                mediaQueuedCount: 0,
+              });
+          })
+      );
+      try {
+        // Mount first, then flush the list effect's zero-delay timer.
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        act(() => root.render(<App />));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
         });
-      }
-      return artV2;
-    });
-    vi.spyOn(platform, "updateArticle").mockImplementation(async (_id, patch) => ({
-      ...artV2,
-      isStarred: patch.isStarred ?? artV2.isStarred,
-    }));
+        expect(container.textContent).toContain("版本一原始正文段落");
 
-    let finishManual!: () => void;
-    const fetchManual = vi.spyOn(platform, "fetchArticleFullText").mockImplementation(
-      () => new Promise((resolve) => {
-        finishManual = () => resolve({ article: artV2, upgraded: true, reason: null, mediaQueuedCount: 0 });
-      })
-    );
-    try {
-      // Mount first, then flush the list effect's zero-delay timer.
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      act(() => root.render(<App />));
-      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-      expect(container.textContent).toContain("版本一原始正文段落");
+        const announce = () =>
+          emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
+            articleId: artV1.id,
+            contentRevision: 2,
+          });
+        if (manual) {
+          act(() =>
+            container
+              .querySelector<HTMLButtonElement>('[title="尝试从原文网页抓取完整正文"]')!
+              .click()
+          );
+          expect(fetchManual).toHaveBeenCalledWith(artV1.id, 1, "0");
+        } else {
+          act(announce);
+          expect(getArticleCall).toBe(2);
+        }
 
-      const announce = () => emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
-        articleId: artV1.id, contentRevision: 2,
-      });
-      if (manual) {
-        act(() => container.querySelector<HTMLButtonElement>('[title="尝试从原文网页抓取完整正文"]')!.click());
-        expect(fetchManual).toHaveBeenCalledWith(artV1.id, 1);
-      } else {
-        act(announce);
-        expect(getArticleCall).toBe(2);
-      }
-
-      const p = container.querySelector('.kuu-prose [data-p-idx="0"]')!;
-      const textNode = p.firstChild as Text;
-      const range = document.createRange();
-      range.setStart(textNode, 0);
-      range.setEnd(textNode, 8);
-      const sel = window.getSelection()!;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      act(() => {
-        p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-      });
-      expect(container.querySelector(".selection-popover")).not.toBeNull();
-
-      if (manual) {
-        act(announce);
+        const p = container.querySelector('.kuu-prose [data-p-idx="0"]')!;
+        const textNode = p.firstChild as Text;
+        const range = document.createRange();
+        range.setStart(textNode, 0);
+        range.setEnd(textNode, 8);
+        const sel = window.getSelection()!;
+        sel.removeAllRanges();
+        sel.addRange(range);
+        act(() => {
+          if (mode === "keyboard") document.dispatchEvent(new Event("selectionchange"));
+          else
+            p.dispatchEvent(
+              new MouseEvent(mode === "drag" ? "mousedown" : "mouseup", { bubbles: true })
+            );
+        });
+        if (mode === "manual") {
+          act(announce);
+          expect(container.textContent).toContain("完整正文已就绪");
+        }
+        await act(async () => {
+          if (manual) finishManual();
+          else resolveReloadV2(artV2);
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(container.textContent).toContain("版本一原始正文段落");
+        expect(container.textContent).not.toContain("版本二全新完整正文内容");
+        expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
         expect(container.textContent).toContain("完整正文已就绪");
+        if (mode === "keyboard" || mode === "drag") {
+          expect(sel.getRangeAt(0).startContainer).toBe(textNode);
+          expect(visibleRow()).toBe(row(artV1));
+          act(() => {
+            p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+          });
+        }
+        expect(container.querySelector(".selection-popover")).not.toBeNull();
+
+        expect(sel.getRangeAt(0).startContainer).toBe(textNode);
+        expect(sel.getRangeAt(0).endOffset).toBe(8);
+        expect(visibleRow()).toBe(row(artV1));
+        const selected = textNode.data.slice(0, 8);
+        list.mockResolvedValue({
+          items: [artV2],
+          totalCount: 1,
+          elapsedMs: 1,
+          nextOffset: null,
+          nextCursor: null,
+        });
+        await act(async () => {
+          emitTauriEvent(KUU_EVENTS.ARTICLE_CLIPPED, { articleId: artV1.id });
+        });
+        expect(getArticleCall).toBe(manual ? 1 : 2);
+        expect(visibleRow()).toBe(row(artV1));
+        expect(sel.toString()).toBe(selected);
+
+        // Clicking star while rev-2 is pending MUST update ONLY star metadata, keeping rev-1正文!
+        const starBtn = container.querySelector('button[title="星标"]') as HTMLButtonElement;
+        expect(starBtn).not.toBeNull();
+        await act(async () => {
+          starBtn.click();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(starBtn.className).toContain("active");
+        expect(container.textContent).toContain("版本一原始正文段落");
+        expect(container.textContent).not.toContain("版本二全新完整正文内容");
+        expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
+
+        expect(visibleRow()).toBe(row(artV1));
+        expect(sel.toString()).toBe(selected);
+        expect(container.querySelector(".selection-popover")).not.toBeNull();
+
+        // Explicit user click on "切换查看" must respect an active range even after the request returns.
+        const switchBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+          b.textContent?.includes("切换查看")
+        ) as HTMLButtonElement;
+        expect(switchBtn).not.toBeUndefined();
+        await act(async () => {
+          switchBtn.click();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(sel.toString()).toBe(selected);
+        expect(container.textContent).toContain("版本一原始正文段落");
+        act(() => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        });
+        if (mode === "keyboard" || mode === "drag") {
+          // The first explicit request starts with no selection. The gesture
+          // begins after the click, before getArticle resolves.
+          let release!: (article: ArticleDetail) => void;
+          vi.mocked(platform.getArticle).mockImplementationOnce(
+            () =>
+              new Promise<ArticleDetail>((resolve) => {
+                release = resolve;
+              })
+          );
+          act(() => switchBtn.click());
+          expect(sel.isCollapsed).toBe(true);
+          act(() => {
+            if (mode === "drag") p.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+            const nextRange = document.createRange();
+            nextRange.setStart(textNode, 2);
+            nextRange.setEnd(textNode, 9);
+            sel.removeAllRanges();
+            sel.addRange(nextRange);
+            document.dispatchEvent(new Event("selectionchange"));
+          });
+          await act(async () => {
+            release(artV2);
+            await vi.advanceTimersByTimeAsync(0);
+          });
+          expect(container.querySelector('.kuu-prose [data-p-idx="0"]')).toBe(p);
+          expect(sel.toString()).toBe(textNode.data.slice(2, 9));
+          expect(visibleRow()).toBe(row(artV1));
+          expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
+          expect(container.textContent).toContain("完整正文已就绪");
+          act(() => {
+            p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+          });
+          act(() => {
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          });
+        }
+        await act(async () => {
+          switchBtn.click();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(container.textContent).toContain("版本二全新完整正文内容");
+        expect(container.querySelector(".article-title")?.textContent).toBe(artV2.displayTitle);
+        expect(visibleRow()).toBe(row(artV2));
+        expect(sel.isCollapsed).toBe(true);
+      } finally {
+        window.getSelection()?.removeAllRanges();
+        Range.prototype.getBoundingClientRect = origRangeRect;
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.cancelAnimationFrame = origCancelRaf;
+        if (prevTauriInternals === undefined) {
+          delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+        } else {
+          (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ =
+            prevTauriInternals;
+        }
+        vi.restoreAllMocks();
+        platform.listArticles = origListArticles;
+        platform.getArticle = origGetArticle;
+        platform.listHighlights = origListHighlights;
+        platform.updateArticle = origUpdateArticle;
+        platform.listFeeds = origListFeeds;
+        platform.getRssStats = origGetRssStats;
       }
-      await act(async () => {
-        if (manual) finishManual();
-        else resolveReloadV2(artV2);
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      expect(container.textContent).toContain("版本一原始正文段落");
-      expect(container.textContent).not.toContain("版本二全新完整正文内容");
-      expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
-      expect(container.querySelector(".selection-popover")).not.toBeNull();
-      expect(container.textContent).toContain("完整正文已就绪");
-
-      expect(sel.getRangeAt(0).startContainer).toBe(textNode);
-      expect(sel.getRangeAt(0).endOffset).toBe(8);
-      expect(visibleRow()).toBe(row(artV1));
-      const selected = textNode.data.slice(0, 8);
-      list.mockResolvedValue({ items: [artV2], totalCount: 1, elapsedMs: 1, nextOffset: null, nextCursor: null });
-      await act(async () => {
-        emitTauriEvent(KUU_EVENTS.ARTICLE_CLIPPED, { articleId: artV1.id });
-      });
-      expect(getArticleCall).toBe(manual ? 1 : 2);
-      expect(visibleRow()).toBe(row(artV1));
-      expect(sel.toString()).toBe(selected);
-
-      // Clicking star while rev-2 is pending MUST update ONLY star metadata, keeping rev-1正文!
-      const starBtn = container.querySelector('button[title="星标"]') as HTMLButtonElement;
-      expect(starBtn).not.toBeNull();
-      await act(async () => {
-        starBtn.click();
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      expect(starBtn.className).toContain("active");
-      expect(container.textContent).toContain("版本一原始正文段落");
-      expect(container.textContent).not.toContain("版本二全新完整正文内容");
-      expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
-
-      expect(visibleRow()).toBe(row(artV1));
-      expect(sel.toString()).toBe(selected);
-      expect(container.querySelector(".selection-popover")).not.toBeNull();
-
-      // Explicit user click on "切换查看" switches to rev-2 immediately!
-      const switchBtn = Array.from(container.querySelectorAll("button")).find((b) =>
-        b.textContent?.includes("切换查看")
-      ) as HTMLButtonElement;
-      expect(switchBtn).not.toBeUndefined();
-      await act(async () => {
-        switchBtn.click();
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      expect(container.textContent).toContain("版本二全新完整正文内容");
-      expect(container.querySelector(".article-title")?.textContent).toBe(artV2.displayTitle);
-      expect(visibleRow()).toBe(row(artV2));
-      expect(sel.isCollapsed).toBe(true);
-    } finally {
-      window.getSelection()?.removeAllRanges();
-      Range.prototype.getBoundingClientRect = origRangeRect;
-      globalThis.requestAnimationFrame = origRaf;
-      globalThis.cancelAnimationFrame = origCancelRaf;
-      if (prevTauriInternals === undefined) {
-        delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
-      } else {
-        (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ =
-          prevTauriInternals;
-      }
-      vi.restoreAllMocks();
-      platform.listArticles = origListArticles;
-      platform.getArticle = origGetArticle;
-      platform.listHighlights = origListHighlights;
-      platform.updateArticle = origUpdateArticle;
-      platform.listFeeds = origListFeeds;
-      platform.getRssStats = origGetRssStats;
     }
-  });
+  );
 
   it.each([false, true])("App keeps both surfaces on the selected version during automatic full text (upgraded=%s)", async (upgraded) => {
     const artV1: ArticleDetail = {
+      trashGeneration: "0",
       id: "art-p1b2-race",
       canonicalUrl: "https://example.com/p1b2-race",
       originalUrl: "https://example.com/p1b2-race",
@@ -2170,6 +3106,7 @@ describe("FeedsPane & feed query contract", () => {
       totalCount: 1,
       elapsedMs: 1,
     });
+    vi.spyOn(platform, "getMetadata").mockResolvedValue(artV1);
     vi.spyOn(platform, "listHighlights").mockResolvedValue({
       items: [],
       totalCount: 0,
@@ -2245,4 +3182,46 @@ describe("FeedsPane & feed query contract", () => {
       platform.getRssStats = origGetRssStats;
     }
   });
+});
+
+it("protects both same-URL copies, stale generation writes and subscription deletion warnings", async () => {
+  const mock = createWebMockPlatformAdapter();
+  const added = await mock.addFeed({ url: "https://m2a.example.org/rss" });
+  const first = (await mock.listArticles({ feedId: added.feed.id, status: "all" })).items[0];
+  const p = await mock.deletePreview(first.id, first.trashGeneration);
+  expect(p.highlights).toBe(0);
+  expect(deletionPrompt([p], "move")).toBe("确定删除这篇文章吗？重新获取 RSS 时可能会再次出现。");
+  const old = await mock.deleteArticle(p);
+  expect(await mock.getArticle(first.id)).toBeNull();
+  expect((await mock.getRssStats()).totalRssArticles).toBe(0);
+  const copy = (
+    await mock.createClip({ url: first.originalUrl, title: "重剪", contentMarkdown: "第二份" })
+  ).article;
+  expect(copy.id).not.toBe(first.id);
+  await expect(mock.restoreArticle(first.id, old.trashGeneration)).rejects.toThrow(
+    "RestoreConflict"
+  );
+  const other = await mock.deleteArticle(await mock.deletePreview(copy.id, copy.trashGeneration));
+  expect(deletionPrompt([other], "move")).toBe("确定删除这篇文章吗？");
+  await mock.restoreArticle(first.id, old.trashGeneration);
+  expect(await mock.purgeTrash([old, other])).toBe(1);
+  await expect(mock.updateArticle(first.id, { isStarred: true }, "0")).rejects.toThrow(
+    "StaleGeneration"
+  );
+  expect((await mock.getArticle(first.id))?.trashGeneration).toBe("1");
+});
+
+it("keeps the RSS item in trash until purge and then imports a fresh revision", async () => {
+  const mock = createWebMockPlatformAdapter();
+  const { feed } = await mock.addFeed({ url: "https://m2a.example.org/return" });
+  const list = () => mock.listArticles({ feedId: feed.id, status: "all" });
+  const a = (await list()).items[0];
+  const old = await mock.deleteArticle(await mock.deletePreview(a.id, a.trashGeneration));
+  expect((await mock.refreshFeed(feed.id)).addedCount).toBe(0);
+  expect(await mock.purgeTrash([old])).toBe(1);
+  expect((await mock.refreshFeed(feed.id)).addedCount).toBe(1);
+  const next = (await list()).items[0];
+  expect(next.id).not.toBe(a.id);
+  expect(next.contentRevision).toBe(1);
+  expect((await mock.refreshFeed(feed.id)).addedCount).toBe(0);
 });

@@ -18,6 +18,7 @@ it("keeps clip and settings actions without a stress benchmark entry", () => {
   );
   const labels = Array.from(host.querySelectorAll("button"), (button) => button.textContent);
   expect(labels).toContain("手动剪存");
+  expect(labels.slice(-3)).toEqual(["手动剪存", "回收站", "设置"]);
   expect(labels).toContain("设置");
   expect(host.textContent).not.toContain("性能压测");
 });

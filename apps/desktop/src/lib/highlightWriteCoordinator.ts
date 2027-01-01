@@ -1,7 +1,16 @@
+import { trimNote } from "./articleDisplay";
 import type { HighlightItem, UpdateHighlightInput } from "@kuu/shared";
 import { platform } from "../adapters/platform";
 
 export type HighlightWriteSource = "highlights" | "reader";
+
+export type DeleteDraft = Readonly<{ session: string; revision: number; text: string }>;
+interface DeleteOptions {
+  generation: string;
+  articleId?: string | null;
+  source: HighlightWriteSource;
+  draft?: DeleteDraft;
+}
 
 export type HighlightWriteEvent =
   | {
@@ -13,23 +22,29 @@ export type HighlightWriteEvent =
       type: "updated";
       id: string;
       item: HighlightItem;
+      session?: string;
       submittedNote?: string;
       draftRevisionAtSubmit?: number;
       source: HighlightWriteSource;
     }
   | {
       type: "deleted";
+      generation: string;
       id: string;
       articleId: string | null;
       deleted: boolean;
+      draft?: DeleteDraft;
       source: HighlightWriteSource;
     }
   | {
       type: "article-deleted";
+      generation: string;
       articleId: string;
     }
   | {
       type: "error";
+      articleId?: string | null;
+      generation?: string;
       op: "update" | "delete";
       id: string;
       source: HighlightWriteSource;
@@ -45,10 +60,15 @@ export interface InFlightHighlightSave {
 }
 
 export interface UpdateHighlightMeta {
+  generation: string;
+  articleId: string;
+  session?: string;
+  authorizedSave?: boolean;
   draftRevisionAtSubmit?: number;
 }
 
 export interface HighlightWriteCoordinator {
+  guardArticle: (id: string) => () => void;
   getWriteEpoch: () => number;
   bumpWriteEpoch: () => number;
   nextDraftRevision: () => number;
@@ -61,17 +81,18 @@ export interface HighlightWriteCoordinator {
   updateHighlight: (
     input: UpdateHighlightInput,
     source: HighlightWriteSource,
-    meta?: UpdateHighlightMeta
+    meta: UpdateHighlightMeta
   ) => Promise<HighlightItem>;
   deleteHighlight: (
     id: string,
-    opts: { articleId?: string | null; source: HighlightWriteSource }
+    opts: DeleteOptions
   ) => Promise<boolean>;
-  notifyArticleDeleted: (articleId: string) => void;
+  notifyArticleDeleted: (articleId: string, generation: string) => void;
   subscribe: (listener: (event: HighlightWriteEvent) => void) => () => void;
 }
 
 export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
+  const locked = new Set<string>();
   let writeEpoch = 0;
   let draftRevisionSeq = 0;
   const inFlightSaves = new Map<string, InFlightHighlightSave>();
@@ -93,6 +114,12 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
   };
 
   return {
+    guardArticle: (id) => {
+      locked.add(id);
+      return () => {
+        locked.delete(id);
+      };
+    },
     getWriteEpoch: () => writeEpoch,
     bumpWriteEpoch: () => {
       writeEpoch += 1;
@@ -112,8 +139,10 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
     updateHighlight: async (
       input: UpdateHighlightInput,
       source: HighlightWriteSource,
-      meta?: UpdateHighlightMeta
+      meta: UpdateHighlightMeta
     ): Promise<HighlightItem> => {
+      if (locked.has(meta.articleId) && !meta.authorizedSave)
+        throw new Error("正在处理文章，请稍候");
       if (inFlightSaves.has(input.id)) {
         throw new Error("该高亮正在保存批注，请稍候完成后再操作。");
       }
@@ -121,7 +150,7 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
         throw new Error("该高亮正在删除中，无法修改。");
       }
 
-      const promise = platform.updateHighlight(input);
+      const promise = platform.updateHighlight(input, meta.generation);
       inFlightSaves.set(input.id, {
         id: input.id,
         submittedNote: input.note,
@@ -133,6 +162,13 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
 
       try {
         const updated = await promise;
+        if (
+          updated.id !== input.id ||
+          updated.articleId !== meta.articleId ||
+          updated.trashGeneration !== meta.generation ||
+          (input.note !== undefined && updated.note !== trimNote(input.note))
+        )
+          throw new Error("批注保存结果发生变化，请核对后重试。");
         writeEpoch += 1;
         inFlightSaves.delete(input.id);
         emitState();
@@ -140,6 +176,7 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
           type: "updated",
           id: input.id,
           item: updated,
+          session: meta.session,
           submittedNote: input.note,
           draftRevisionAtSubmit: meta?.draftRevisionAtSubmit,
           source,
@@ -152,6 +189,8 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
         emit({
           type: "error",
           op: "update",
+          generation: meta.generation,
+          articleId: meta.articleId,
           id: input.id,
           source,
           message,
@@ -162,8 +201,9 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
 
     deleteHighlight: async (
       id: string,
-      opts: { articleId?: string | null; source: HighlightWriteSource }
+      opts: DeleteOptions
     ): Promise<boolean> => {
+      if (opts.articleId && locked.has(opts.articleId)) throw new Error("正在处理文章，请稍候");
       if (inFlightSaves.has(id)) {
         throw new Error("该高亮正在保存批注，请稍候完成后再删除。");
       }
@@ -172,14 +212,18 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
         return existing;
       }
 
+      const draft = opts.draft && { ...opts.draft };
       const promise = (async () => {
         try {
-          const deleted = await platform.deleteHighlight(id);
+          const deleted = await platform.deleteHighlight(id, opts.generation);
+          if (!deleted) throw new Error("NotFound");
           writeEpoch += 1;
           inFlightDeletes.delete(id);
           emitState();
           emit({
             type: "deleted",
+            draft,
+            generation: opts.generation,
             id,
             articleId: opts.articleId ?? null,
             deleted,
@@ -193,6 +237,8 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
           emit({
             type: "error",
             op: "delete",
+            generation: opts.generation,
+            articleId: opts.articleId,
             id,
             source: opts.source,
             message,
@@ -206,9 +252,9 @@ export function createHighlightWriteCoordinator(): HighlightWriteCoordinator {
       return promise;
     },
 
-    notifyArticleDeleted: (articleId: string) => {
+    notifyArticleDeleted: (articleId: string, generation: string) => {
       writeEpoch += 1;
-      emit({ type: "article-deleted", articleId });
+      emit({ type: "article-deleted", articleId, generation });
     },
 
     subscribe: (listener: (event: HighlightWriteEvent) => void) => {

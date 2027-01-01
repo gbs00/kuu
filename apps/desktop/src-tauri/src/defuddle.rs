@@ -1373,6 +1373,7 @@ done
         );
         let (queue, _clip, mut rss) = MediaCacheQueue::new_with_channels_for_test(1, 1);
         queue.enqueue_rss(ImageJob {
+            expected_trash_generation: 0,
             article_id: "slots".into(),
             expected_content_revision: 2,
             urls: article.candidates.remote_urls,

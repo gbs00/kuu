@@ -35,6 +35,13 @@ pub const MAX_MEDIA_RETRY_ATTEMPTS: i64 = 6;
 const MAX_MEDIA_BACKOFF_MS: i64 = 24 * 60 * 60 * 1000; // 24 hours
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Eligibility {
+    Eligible,
+    ArticleUnavailable,
+    StaleGeneration,
+    FeedUnavailable,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaDownloadEligibility {
     Proceed,
     Skip,
@@ -43,6 +50,7 @@ pub enum MediaDownloadEligibility {
 
 #[derive(Debug, Clone)]
 pub struct PendingMediaRecord {
+    pub trash_generation: i64,
     pub article_id: String,
     pub content_revision: i64,
     pub original_url: String,
@@ -114,6 +122,7 @@ pub enum RssUpsertOutcome {
         article_id: String,
     },
     SkippedConflict,
+    SkippedTrashed,
     SkippedFeedDeleted,
 }
 
@@ -126,6 +135,8 @@ pub struct UpgradeFullTextOutcome {
 
 #[derive(Debug, Clone)]
 pub struct ArticleFullTextMeta {
+    pub trash_generation: i64,
+    pub frozen: bool,
     pub id: String,
     pub original_url: String,
     pub source_type: String,
@@ -220,6 +231,15 @@ impl Database {
         let db_path = data_dir.join("kuu.sqlite");
         let mut writer_conn = Connection::open(&db_path)
             .map_err(|e| format!("Failed opening SQLite database: {e}"))?;
+        let version: i64 = writer_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if version > CURRENT_SCHEMA_VERSION {
+            return Err(format!("Unsupported future database version {version}"));
+        }
+        if version != CURRENT_SCHEMA_VERSION && !has_exclusive_startup {
+            return Err("升级前请退出其他 Kuu 实例".into());
+        }
         configure_writer_connection(&writer_conn)?;
         run_migrations(&mut writer_conn)?;
         if has_exclusive_startup {
@@ -329,11 +349,9 @@ impl Database {
     ) -> Result<Option<(String, String, String)>, String> {
         let canonical = canonicalize_url(raw_url)?;
         self.run_read(move |conn| {
-            conn.query_row(
-                "SELECT id, title, status FROM articles WHERE canonical_url = ?1 AND is_stress=0",
-                params![canonical],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+            conn.query_row("SELECT id, title, status FROM articles WHERE canonical_url = ?1 AND is_stress=0 AND trashed_at IS NULL", params![canonical], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()
             .map_err(|e| format!("check_url_exists query failed: {e}"))
         })
@@ -456,7 +474,7 @@ impl Database {
                 .map_err(|e| format!("Begin clip transaction failed: {e}"))?;
 
             let existing = tx.query_row(
-                "SELECT id, NULLIF(TRIM(author),''), tags_json, is_stress, rowid FROM articles WHERE canonical_url = ?1",
+                "SELECT id, NULLIF(TRIM(author),''), tags_json, is_stress, rowid FROM articles WHERE canonical_url = ?1 AND trashed_at IS NULL",
                 [&canonical_url], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?,
                     r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, i64>(4)?)),
             ).optional().map_err(|e| e.to_string())?;
@@ -487,8 +505,8 @@ impl Database {
                     tx.execute(
                         "UPDATE articles SET author=CASE WHEN ?2 IS NOT NULL AND COALESCE(TRIM(author),'')='' THEN ?2 ELSE author END,
                          site_name=COALESCE(site_name,?3),
-                         published_at=COALESCE(published_at,?4), tags_json=?5 WHERE id=?1",
-                        params![id, author, site_name, published_at, merged_tags_json],
+                         published_at=COALESCE(published_at,?4), tags_json=?5,media_pinned_at=coalesce(media_pinned_at,?6),clip_frozen_at=coalesce(clip_frozen_at,?6) WHERE id=?1",
+                        params![id, author, site_name, published_at, merged_tags_json,now],
                     ).map_err(|e| e.to_string())?;
                     if let (None, Some(name)) = (old_author, author) {
                         tx.execute("UPDATE articles_fts SET author_tokens=?2 WHERE rowid=?1",
@@ -504,8 +522,8 @@ impl Database {
                             id, canonical_url, original_url, title, author, site_name, published_at,
                             clipped_at, updated_at, status, source_type, excerpt, content_markdown,
                             content_html, word_count, reading_time_min, tags_json, is_starred,
-                            scroll_progress, user_edited, is_stress, content_revision
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0.0, 0, 0, 1)",
+                            scroll_progress, user_edited, is_stress, content_revision,media_pinned_at,clip_frozen_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0.0, 0, 0, 1,?8,?8)",
                         params![
                             id,
                             canonical_url,
@@ -588,7 +606,7 @@ impl Database {
 
         self.run_write(move |conn| {
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin RSS ingest tx failed: {e}"))?;
 
             let feed_enabled: Option<i64> = tx
@@ -609,19 +627,19 @@ impl Database {
             // A hidden GUID still owns its unique key, even if the feed
             // later points that GUID at an unrelated, previously unseen URL.
             let by_guid = tx.query_row(
-                "SELECT fe.article_id, a.is_stress FROM feed_entries fe
+                "SELECT fe.article_id, a.is_stress,a.trashed_at IS NOT NULL FROM feed_entries fe
                  JOIN articles a ON a.id=fe.article_id WHERE fe.feed_id=?1 AND fe.guid=?2",
                 params![item.feed_id, item.guid],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?,r.get::<_,bool>(2)?)),
             ).optional().map_err(|e| format!("Lookup feed_entries by guid failed: {e}"))?;
-            let by_guid = match by_guid {
-                Some((_, true)) => return Ok(RssUpsertOutcome::SkippedConflict),
-                other => other.map(|(id, _)| id),
+            let trashed_guid=by_guid.as_ref().is_some_and(|v|v.2);let by_guid = match by_guid {
+                Some((_, true,_)) => return Ok(RssUpsertOutcome::SkippedConflict),
+                other => other.map(|(id, _,_)| id),
             };
 
             let by_url: Option<(String, i64)> = tx
                 .query_row(
-                    "SELECT id, is_stress FROM articles WHERE canonical_url = ?1",
+                    "SELECT id, is_stress FROM articles WHERE canonical_url = ?1 AND trashed_at IS NULL",
                     params![item.canonical_url],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -635,6 +653,8 @@ impl Database {
             }
             let by_url_id = by_url.map(|(id, _)| id);
 
+            if trashed_guid {return Ok(if by_url_id.is_some(){RssUpsertOutcome::SkippedConflict}else{RssUpsertOutcome::SkippedTrashed})}
+            if by_url_id.is_none() && tx.query_row("SELECT EXISTS(SELECT 1 FROM articles WHERE canonical_url=?1 AND trashed_at IS NOT NULL)",[&item.canonical_url],|r|r.get::<_,bool>(0)).map_err(|e|e.to_string())? {return Ok(RssUpsertOutcome::SkippedTrashed)}
             match (by_guid, by_url_id) {
                 (Some(guid_article_id), Some(url_article_id)) if guid_article_id != url_article_id => {
                     eprintln!(
@@ -747,6 +767,13 @@ impl Database {
         .await
     }
 
+    pub(crate) async fn require_active(&self, id: String, g: i64) -> Result<(), String> {
+        self.run_read(move |conn| {
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            active(&tx, &id, g)
+        })
+        .await
+    }
     pub async fn get_article_for_full_text_check(
         &self,
         id: String,
@@ -754,8 +781,8 @@ impl Database {
         self.run_read(move |conn| {
             conn.query_row(
                 "SELECT a.id, a.original_url, a.source_type, a.user_edited, a.content_revision,
-                        (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS hl_cnt
-                 FROM articles a WHERE a.id = ?1 AND a.is_stress=0",
+                        (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS hl_cnt,a.trash_generation,a.clip_frozen_at IS NOT NULL
+                 FROM articles a WHERE a.id = ?1 AND a.is_stress=0 AND a.trashed_at IS NULL",
                 params![id],
                 |row| {
                     Ok(ArticleFullTextMeta {
@@ -764,7 +791,7 @@ impl Database {
                         source_type: row.get(2)?,
                         user_edited: row.get::<_, i64>(3)? != 0,
                         content_revision: row.get(4)?,
-                        highlight_count: row.get(5)?,
+                        highlight_count: row.get(5)?,trash_generation:row.get(6)?,frozen:row.get(7)?,
                     })
                 },
             )
@@ -786,7 +813,7 @@ impl Database {
                     "SELECT COUNT(*)
                      FROM feeds f
                      JOIN feed_entries fe ON fe.feed_id = f.id
-                     JOIN articles a ON a.id=fe.article_id AND a.is_stress=0
+                     JOIN articles a ON a.id=fe.article_id AND a.is_stress=0 AND a.trashed_at IS NULL AND a.clip_frozen_at IS NULL
                      WHERE f.id = ?1
                        AND f.enabled = 1
                        AND f.fetch_full_text = 1
@@ -811,7 +838,7 @@ impl Database {
                 "SELECT f.id
                  FROM feeds f
                  JOIN feed_entries fe ON fe.feed_id = f.id
-                 JOIN articles a ON a.id=fe.article_id AND a.is_stress=0
+                 JOIN articles a ON a.id=fe.article_id AND a.is_stress=0 AND a.trashed_at IS NULL AND a.clip_frozen_at IS NULL
                  WHERE fe.article_id = ?1
                    AND f.enabled = 1
                    AND f.fetch_full_text = 1
@@ -834,18 +861,18 @@ impl Database {
         feed_id: String,
         after: Option<(i64, String)>,
         limit: usize,
-    ) -> Result<Vec<(String, i64, i64)>, String> {
+    ) -> Result<Vec<(String, i64, i64, i64)>, String> {
         let cap = limit.clamp(1, 200) as i64;
         self.run_read(move |conn| {
             let mut out = Vec::new();
             if let Some((after_clipped_at, after_id)) = after {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT DISTINCT a.id, a.content_revision, a.clipped_at
+                        "SELECT DISTINCT a.id, a.content_revision, a.clipped_at,a.trash_generation
                          FROM feed_entries fe
                          JOIN articles a ON a.id = fe.article_id
                          WHERE fe.feed_id = ?1
-                           AND a.source_type = 'rss' AND a.is_stress=0
+                           AND a.source_type = 'rss' AND a.is_stress=0 AND a.trashed_at IS NULL AND a.clip_frozen_at IS NULL
                            AND a.user_edited = 0
                            AND a.content_revision = 1
                            AND NOT EXISTS (SELECT 1 FROM highlights h WHERE h.article_id = a.id)
@@ -861,7 +888,7 @@ impl Database {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(2)?,r.get(3)?,
                         ))
                     })
                     .map_err(|e| {
@@ -873,11 +900,11 @@ impl Database {
             } else {
                 let mut stmt = conn
                     .prepare(
-                        "SELECT DISTINCT a.id, a.content_revision, a.clipped_at
+                        "SELECT DISTINCT a.id, a.content_revision, a.clipped_at,a.trash_generation
                          FROM feed_entries fe
                          JOIN articles a ON a.id = fe.article_id
                          WHERE fe.feed_id = ?1
-                           AND a.source_type = 'rss' AND a.is_stress=0
+                           AND a.source_type = 'rss' AND a.is_stress=0 AND a.trashed_at IS NULL AND a.clip_frozen_at IS NULL
                            AND a.user_edited = 0
                            AND a.content_revision = 1
                            AND NOT EXISTS (SELECT 1 FROM highlights h WHERE h.article_id = a.id)
@@ -890,7 +917,7 @@ impl Database {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, i64>(1)?,
-                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(2)?,r.get(3)?,
                         ))
                     })
                     .map_err(|e| format!("Query list_feed_articles_needing_fulltext failed: {e}"))?;
@@ -906,6 +933,7 @@ impl Database {
     /// Manual full-text upgrade (allowed even on unsubscribed RSS articles).
     pub async fn upgrade_article_full_text(
         &self,
+        generation: i64,
         article_id: String,
         expected_content_revision: i64,
         new_markdown: String,
@@ -913,6 +941,7 @@ impl Database {
         new_excerpt: Option<String>,
     ) -> Result<UpgradeFullTextOutcome, String> {
         self.upgrade_article_full_text_with_media(
+            generation,
             article_id,
             expected_content_revision,
             new_markdown,
@@ -927,6 +956,7 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     pub async fn upgrade_article_full_text_with_media(
         &self,
+        generation: i64,
         article_id: String,
         expected_content_revision: i64,
         new_markdown: String,
@@ -936,6 +966,7 @@ impl Database {
         referrer_url: Option<String>,
     ) -> Result<UpgradeFullTextOutcome, String> {
         self.upgrade_full_text_with_candidates(
+            generation,
             None,
             article_id,
             expected_content_revision,
@@ -957,8 +988,10 @@ impl Database {
     /// Background automatic full-text upgrade: inside the SAME SQLite write transaction,
     /// re-verifies that `feeds` row still exists, `enabled = 1`, `fetch_full_text = 1`,
     /// AND `feed_entries` still links `(feed_id, article_id)`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn upgrade_article_full_text_auto(
         &self,
+        generation: i64,
         feed_id: String,
         article_id: String,
         expected_content_revision: i64,
@@ -967,6 +1000,7 @@ impl Database {
         new_excerpt: Option<String>,
     ) -> Result<UpgradeFullTextOutcome, String> {
         self.upgrade_article_full_text_auto_with_media(
+            generation,
             feed_id,
             article_id,
             expected_content_revision,
@@ -982,6 +1016,7 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     pub async fn upgrade_article_full_text_auto_with_media(
         &self,
+        generation: i64,
         feed_id: String,
         article_id: String,
         expected_content_revision: i64,
@@ -992,6 +1027,7 @@ impl Database {
         referrer_url: Option<String>,
     ) -> Result<UpgradeFullTextOutcome, String> {
         self.upgrade_full_text_with_candidates(
+            generation,
             Some(feed_id),
             article_id,
             expected_content_revision,
@@ -1013,6 +1049,7 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn upgrade_full_text_with_candidates(
         &self,
+        generation: i64,
         auto_feed_id: Option<String>,
         article_id: String,
         expected_content_revision: i64,
@@ -1023,6 +1060,7 @@ impl Database {
         referrer_url: Option<String>,
     ) -> Result<UpgradeFullTextOutcome, String> {
         self.upgrade_article_full_text_inner(
+            generation,
             auto_feed_id,
             article_id,
             expected_content_revision,
@@ -1040,6 +1078,7 @@ impl Database {
     #[allow(clippy::too_many_arguments)]
     async fn upgrade_article_full_text_inner(
         &self,
+        generation: i64,
         auto_feed_id: Option<String>,
         article_id: String,
         expected_content_revision: i64,
@@ -1055,6 +1094,7 @@ impl Database {
         let read_snapshot = self
             .run_read(move |conn| {
                 let conn = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+                active(&conn,&read_id,generation)?;
                 struct ReadSnapshot {
                     source_type: String,
                     user_edited: i64,
@@ -1069,7 +1109,7 @@ impl Database {
                         "SELECT source_type, user_edited, content_revision, content_markdown,
                                 title, author,
                                 (SELECT COUNT(*) FROM highlights h WHERE h.article_id = articles.id) AS hl_cnt
-                         FROM articles WHERE id = ?1 AND is_stress=0",
+                         FROM articles WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL",
                         params![read_id],
                         |row| {
                             Ok(ReadSnapshot {
@@ -1117,7 +1157,12 @@ impl Database {
             return Err(format!("Article not found: {article_id}"));
         };
 
-        let quick_reject = if snap_source_type != "rss" {
+        if snap_detail.summary.trash_generation != generation {
+            return Err("StaleGeneration".into());
+        }
+        let quick_reject = if snap_detail.summary.clip_frozen_at.is_some() {
+            Some("ArticleFrozen")
+        } else if snap_source_type != "rss" {
             Some("仅支持对 RSS 来源文章抓取全文")
         } else if snap_user_edited != 0 {
             Some("文章已包含用户编辑，已保留现有正文")
@@ -1239,11 +1284,11 @@ impl Database {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin upgrade_article_full_text tx failed: {e}"))?;
 
-            let meta_opt: Option<(i64, String, i64, i64, i64)> = tx
+            active(&tx,&article_id,generation)?;let meta_opt: Option<(i64, String, i64, i64, i64)> = tx
                 .query_row(
                     "SELECT rowid, source_type, user_edited, content_revision,
                             (SELECT COUNT(*) FROM highlights h WHERE h.article_id = articles.id) AS hl_cnt
-                     FROM articles WHERE id = ?1 AND is_stress=0",
+                     FROM articles WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL",
                     params![article_id],
                     |row| {
                         Ok((
@@ -1315,7 +1360,10 @@ impl Database {
                 return reject(&tx, "文章正文版本已变化，请刷新后重试");
             }
 
-            tx.execute(
+            let (pinned,frozen):(bool,bool)=tx.query_row("SELECT media_pinned_at IS NOT NULL, clip_frozen_at IS NOT NULL FROM articles WHERE id=?1",[&article_id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(|e|e.to_string())?;
+            if frozen {return reject(&tx,"ArticleFrozen")}
+            media_refs::hold_replaced(&tx,&article_id,current_revision,pinned,&images)?;
+            let affected=tx.execute(
                 "UPDATE articles SET
                     content_markdown = ?2,
                     content_html = ?3,
@@ -1325,7 +1373,7 @@ impl Database {
                     content_revision = content_revision + 1,
                     lead_image_hash = NULL,
                     updated_at = ?7
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL AND source_type='rss' AND clip_frozen_at IS NULL AND user_edited=0 AND content_revision=?8 AND trash_generation=?9 AND NOT EXISTS(SELECT 1 FROM highlights WHERE article_id=?1)",
                 params![
                     article_id,
                     new_markdown,
@@ -1333,10 +1381,10 @@ impl Database {
                     precomputed.final_excerpt,
                     precomputed.word_count,
                     precomputed.reading_time_min,
-                    now,
+                    now,expected_content_revision,generation,
                 ],
             )
-            .map_err(|e| format!("Update article full text failed: {e}"))?;
+            .map_err(|e| format!("Update article full text failed: {e}"))?;if affected!=1{return Err("StaleGeneration".into())}
 
             tx.execute(
                 "DELETE FROM article_media WHERE article_id = ?1",
@@ -1379,7 +1427,7 @@ impl Database {
 
             refresh_ordered_cover(&tx, &article_id, new_revision)?;
             // Runtime GC only prunes DB rows; shared SHA-256 disk files are reclaimed exclusively at startup.
-            let _ = prune_orphan_media_rows(&tx)?;
+        let _ = prune_orphan_media_rows(&tx)?;
 
             // Duplicate clips may have filled a missing author without changing revision.
             let current_author: Option<String> = tx.query_row(
@@ -1431,6 +1479,7 @@ impl Database {
     /// exact `content_revision`. Skips any URLs already cached in `article_media`.
     pub async fn enqueue_pending_media_rows(
         &self,
+        generation: i64,
         article_id: String,
         content_revision: i64,
         urls: Vec<String>,
@@ -1443,15 +1492,12 @@ impl Database {
         let now = Utc::now().timestamp_millis();
         self.run_write(move |conn| {
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin enqueue_pending_media_rows tx failed: {e}"))?;
+            lifecycle::check_generation(&tx, &article_id, generation)?;
 
             let current_rev: Option<i64> = tx
-                .query_row(
-                    "SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0",
-                    params![article_id],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL", params![article_id], |r| r.get(0))
                 .optional()
                 .map_err(|e| format!("Check article content_revision for pending media failed: {e}"))?;
 
@@ -1504,63 +1550,41 @@ impl Database {
 
     /// Releases the initial auto-fulltext holdback (`next_retry_at > 0` while `attempt_count == 0`)
     /// so revision-1 summary images become immediately eligible when auto full-text falls back.
-    pub async fn mark_pending_media_ready_now(
-        &self,
-        article_id: String,
-        content_revision: i64,
-    ) -> Result<usize, String> {
-        self.run_write(move |conn| {
-            conn.execute(
-                "UPDATE article_pending_media
-                 SET next_retry_at = 0
-                 WHERE article_id = ?1 AND content_revision = ?2 AND attempt_count = 0 AND article_id IN (SELECT id FROM articles WHERE id=?1 AND is_stress=0)",
-                params![article_id, content_revision],
-            )
-            .map_err(|e| format!("Mark pending media ready now failed: {e}"))
-        })
-        .await
-    }
-
-    /// Re-verifies that `feed_id` still exists, remains linked to `article_id`, and (when
-    /// `require_enabled` is true) still has `feeds.enabled = 1`.
+    // Keep feed eligibility and summary release in a single writer reservation.
     pub async fn check_feed_article_active(
         &self,
         feed_id: String,
         article_id: String,
         require_enabled: bool,
-    ) -> Result<bool, String> {
-        self.run_read(move |conn| {
-            let count: i64 = if require_enabled {
-                conn.query_row(
-                    "SELECT COUNT(*)
-                     FROM feeds f
-                     JOIN feed_entries fe ON fe.feed_id = f.id
-                     JOIN articles a ON a.id=fe.article_id AND a.is_stress=0
-                     WHERE f.id = ?1 AND fe.article_id = ?2 AND f.enabled = 1",
-                    params![feed_id, article_id],
-                    |r| r.get(0),
-                )
-            } else {
-                conn.query_row(
-                    "SELECT COUNT(*)
-                     FROM feeds f
-                     JOIN feed_entries fe ON fe.feed_id = f.id
-                     JOIN articles a ON a.id=fe.article_id AND a.is_stress=0
-                     WHERE f.id = ?1 AND fe.article_id = ?2",
-                    params![feed_id, article_id],
-                    |r| r.get(0),
-                )
+        generation: i64,
+        revision: i64,
+        release_summary: bool,
+    ) -> Result<Eligibility, String> {
+        self.run_write(move|c|{
+            let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+            let state=tx.query_row("SELECT f.enabled,a.trash_generation,a.trashed_at,a.content_revision FROM feeds f
+                LEFT JOIN articles a ON a.id=?2 AND a.is_stress=0 AND EXISTS(SELECT 1 FROM feed_entries WHERE feed_id=f.id AND article_id=a.id)
+                WHERE f.id=?1",params![feed_id,article_id],|r| Ok((r.get::<_,bool>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<i64>>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(|e|e.to_string())?;
+            match state {
+                None=>return Ok(Eligibility::FeedUnavailable),
+                Some((false,..)) if require_enabled=>return Ok(Eligibility::FeedUnavailable),
+                Some((_,Some(g),..)) if g!=generation=>return Ok(Eligibility::StaleGeneration),
+                Some((_,Some(_),None,Some(rev))) if rev==revision=>(),
+                _=>return Ok(Eligibility::ArticleUnavailable),
             }
-            .map_err(|e| format!("Check feed article active failed: {e}"))?;
-            Ok(count > 0)
-        })
-        .await
+            if release_summary {
+                tx.execute("UPDATE article_pending_media SET next_retry_at=0 WHERE article_id=? AND content_revision=? AND attempt_count=0",params![article_id,revision]).map_err(|e|e.to_string())?;
+            }
+            tx.commit().map_err(|e|e.to_string())?;
+            Ok(Eligibility::Eligible)
+        }).await
     }
 
     /// P1-3 / P2-1: Pre-download DB eligibility verification invoked by the media worker right
     /// before starting each HTTP GET.
     pub async fn check_media_download_eligibility(
         &self,
+        generation: i64,
         article_id: String,
         expected_content_revision: i64,
         original_url: String,
@@ -1569,9 +1593,9 @@ impl Database {
     ) -> Result<MediaDownloadEligibility, String> {
         self.run_read(move |conn| {
             let conn = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            let current_rev: Option<i64> = conn
+            lifecycle::check_generation(&conn,&article_id,generation)?;let current_rev: Option<i64> = conn
                 .query_row(
-                    "SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0",
+                    "SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL",
                     params![article_id],
                     |r| r.get(0),
                 )
@@ -1600,7 +1624,7 @@ impl Database {
                         "SELECT attempt_count, next_retry_at
                          FROM article_pending_media
                          WHERE article_id = ?1 AND content_revision = ?2 AND original_url = ?3
-                         AND EXISTS (SELECT 1 FROM articles WHERE id=?1 AND is_stress=0 AND content_revision=?2)",
+                         AND EXISTS (SELECT 1 FROM articles WHERE id=?1 AND is_stress=0 AND trashed_at IS NULL AND content_revision=?2)",
                         params![article_id, expected_content_revision, original_url],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
@@ -1679,6 +1703,7 @@ impl Database {
     /// capped at 24h.
     pub async fn record_pending_media_failure(
         &self,
+        generation: i64,
         article_id: String,
         content_revision: i64,
         original_url: String,
@@ -1691,11 +1716,12 @@ impl Database {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin pending failure: {e}"))?;
+            lifecycle::check_generation(&tx,&article_id,generation)?;
             let prev: Option<i64> = tx
                 .query_row(
                     "SELECT attempt_count FROM article_pending_media
                  WHERE article_id = ?1 AND content_revision = ?2 AND original_url = ?3
-                         AND EXISTS (SELECT 1 FROM articles WHERE id=?1 AND is_stress=0 AND content_revision=?2)",
+                         AND EXISTS (SELECT 1 FROM articles WHERE id=?1 AND is_stress=0 AND trashed_at IS NULL AND content_revision=?2)",
                     params![article_id, content_revision, original_url],
                     |r| r.get(0),
                 )
@@ -1720,7 +1746,7 @@ impl Database {
                 "UPDATE article_pending_media
                  SET attempt_count = ?4, next_retry_at = ?5, last_error = ?6
                  WHERE article_id = ?1 AND content_revision = ?2 AND original_url = ?3
-                         AND EXISTS (SELECT 1 FROM articles WHERE id=?1 AND is_stress=0 AND content_revision=?2)",
+                         AND EXISTS (SELECT 1 FROM articles WHERE id=?1 AND is_stress=0 AND trashed_at IS NULL AND content_revision=?2)",
                 params![
                     article_id,
                     content_revision,
@@ -1758,10 +1784,10 @@ impl Database {
                 (None, _) => {
                     let mut stmt = conn
                         .prepare(
-                            "SELECT pm.article_id, pm.content_revision, pm.original_url, pm.referrer_url
+                            "SELECT pm.article_id, pm.content_revision, pm.original_url, pm.referrer_url,a.trash_generation
                              FROM article_pending_media pm
                              JOIN articles a ON a.id = pm.article_id AND a.content_revision = pm.content_revision
-                             WHERE a.is_stress = 0
+                             WHERE a.is_stress = 0 AND a.trashed_at IS NULL
                                AND pm.attempt_count < ?1
                                AND pm.next_retry_at <= ?2
                                AND NOT EXISTS (
@@ -1779,7 +1805,7 @@ impl Database {
                         .map_err(|e| format!("Prepare global pending media backfill failed: {e}"))?;
                     let rows = stmt
                         .query_map(params![MAX_MEDIA_RETRY_ATTEMPTS, now_ms, cap], |r| {
-                            Ok(PendingMediaRecord {
+                            Ok(PendingMediaRecord {trash_generation:r.get(4)?,
                                 article_id: r.get(0)?,
                                 content_revision: r.get(1)?,
                                 original_url: r.get(2)?,
@@ -1794,10 +1820,10 @@ impl Database {
                 (Some(fid), true) => {
                     let mut stmt = conn
                         .prepare(
-                            "SELECT pm.article_id, pm.content_revision, pm.original_url, pm.referrer_url
+                            "SELECT pm.article_id, pm.content_revision, pm.original_url, pm.referrer_url,a.trash_generation
                              FROM article_pending_media pm
                              JOIN articles a ON a.id = pm.article_id AND a.content_revision = pm.content_revision
-                             WHERE a.is_stress = 0
+                             WHERE a.is_stress = 0 AND a.trashed_at IS NULL
                                AND pm.attempt_count < ?1
                                AND pm.next_retry_at <= ?2
                                AND NOT EXISTS (
@@ -1815,7 +1841,7 @@ impl Database {
                         .map_err(|e| format!("Prepare enabled feed pending media backfill failed: {e}"))?;
                     let rows = stmt
                         .query_map(params![MAX_MEDIA_RETRY_ATTEMPTS, now_ms, fid, cap], |r| {
-                            Ok(PendingMediaRecord {
+                            Ok(PendingMediaRecord {trash_generation:r.get(4)?,
                                 article_id: r.get(0)?,
                                 content_revision: r.get(1)?,
                                 original_url: r.get(2)?,
@@ -1830,10 +1856,10 @@ impl Database {
                 (Some(fid), false) => {
                     let mut stmt = conn
                         .prepare(
-                            "SELECT pm.article_id, pm.content_revision, pm.original_url, pm.referrer_url
+                            "SELECT pm.article_id, pm.content_revision, pm.original_url, pm.referrer_url,a.trash_generation
                              FROM article_pending_media pm
                              JOIN articles a ON a.id = pm.article_id AND a.content_revision = pm.content_revision
-                             WHERE a.is_stress = 0
+                             WHERE a.is_stress = 0 AND a.trashed_at IS NULL
                                AND pm.attempt_count < ?1
                                AND pm.next_retry_at <= ?2
                                AND NOT EXISTS (
@@ -1850,7 +1876,7 @@ impl Database {
                         .map_err(|e| format!("Prepare manual feed pending media backfill failed: {e}"))?;
                     let rows = stmt
                         .query_map(params![MAX_MEDIA_RETRY_ATTEMPTS, now_ms, fid, cap], |r| {
-                            Ok(PendingMediaRecord {
+                            Ok(PendingMediaRecord {trash_generation:r.get(4)?,
                                 article_id: r.get(0)?,
                                 content_revision: r.get(1)?,
                                 original_url: r.get(2)?,
@@ -1879,6 +1905,7 @@ impl Database {
         media: CachedMedia,
     ) -> Result<bool, String> {
         self.attach_downloaded_media(
+            0,
             article_id,
             expected_content_revision,
             media,
@@ -1889,6 +1916,7 @@ impl Database {
 
     pub async fn attach_downloaded_media(
         &self,
+        generation: i64,
         article_id: String,
         expected_content_revision: i64,
         media: CachedMedia,
@@ -1899,24 +1927,14 @@ impl Database {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin attach media tx failed: {e}"))?;
+            lifecycle::check_generation(&tx, &article_id, generation)?;
 
             let current_rev: Option<i64> = tx
-                .query_row(
-                    "SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0",
-                    params![article_id],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL", params![article_id], |r| r.get(0))
                 .optional()
                 .map_err(|e| format!("Check article content_revision failed: {e}"))?;
 
             if current_rev != Some(expected_content_revision) {
-                if current_rev.is_some() {
-                    let _ = tx.execute(
-                        "DELETE FROM article_pending_media WHERE article_id = ?1 AND content_revision <= ?2",
-                        params![article_id, expected_content_revision],
-                    );
-                    let _ = tx.commit();
-                }
                 return Ok(false);
             }
 
@@ -1980,21 +1998,21 @@ impl Database {
     ) -> Result<Option<ArticleMediaResponse>, String> {
         self.run_read(move |conn| {
             let conn = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            let row_opt: Option<(String, i64, Option<String>)> = conn
-                .query_row(
-                    "SELECT id, content_revision, lead_image_hash FROM articles WHERE id = ?1 AND is_stress=0",
-                    params![id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
+            let row_opt: Option<(String, i64, Option<String>, i64)> = conn
+                .query_row("SELECT id, content_revision, lead_image_hash,trash_generation FROM articles WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL", params![id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
                 .optional()
                 .map_err(|e| format!("Query article media header failed: {e}"))?;
 
-            let Some((article_id, content_revision, lead_image_hash)) = row_opt else {
+            let Some((article_id, content_revision, lead_image_hash, trash_generation)) = row_opt
+            else {
                 return Ok(None);
             };
             after_header();
             let media_map = load_article_media_map_conn(&conn, &article_id)?;
             Ok(Some(ArticleMediaResponse {
+                trash_generation,
                 article_id,
                 content_revision,
                 lead_image_hash,
@@ -2016,10 +2034,10 @@ impl Database {
                     (SELECT COUNT(DISTINCT fe.article_id)
                      FROM feed_entries fe
                      JOIN articles a ON a.id = fe.article_id
-                     WHERE a.is_stress = 0) AS total_subscribed_articles,
+                     WHERE a.is_stress = 0 AND a.trashed_at IS NULL) AS total_subscribed_articles,
                     (SELECT COUNT(*)
                      FROM articles a
-                     WHERE a.source_type = 'rss' AND a.is_stress = 0) AS total_rss_articles",
+                     WHERE a.source_type = 'rss' AND a.is_stress = 0 AND a.trashed_at IS NULL) AS total_rss_articles",
                 [],
                 |row| {
                     Ok(RssStats {
@@ -2044,7 +2062,7 @@ impl Database {
                             (SELECT COUNT(DISTINCT fe.article_id)
                              FROM feed_entries fe
                              JOIN articles a ON a.id = fe.article_id
-                             WHERE fe.feed_id = f.id AND a.is_stress = 0) AS article_count,
+                             WHERE fe.feed_id = f.id AND a.is_stress = 0 AND a.trashed_at IS NULL) AS article_count,
                             f.created_at, f.updated_at, f.etag_source_url
                      FROM feeds f
                      ORDER BY f.folder ASC, f.title COLLATE NOCASE ASC, f.created_at ASC",
@@ -2082,7 +2100,7 @@ impl Database {
                         (SELECT COUNT(DISTINCT fe.article_id)
                          FROM feed_entries fe
                          JOIN articles a ON a.id = fe.article_id
-                         WHERE fe.feed_id = f.id AND a.is_stress = 0) AS article_count,
+                         WHERE fe.feed_id = f.id AND a.is_stress = 0 AND a.trashed_at IS NULL) AS article_count,
                         f.created_at, f.updated_at, f.etag_source_url
                  FROM feeds f
                  WHERE f.canonical_feed_url = ?1",
@@ -2254,6 +2272,7 @@ impl Database {
         discovered_site_url: Option<String>,
         discovered_description: Option<String>,
         keep_existing_validators: bool,
+        require_enabled: bool,
     ) -> Result<(), String> {
         let bound_source_url = if etag.is_some() || last_modified.is_some() {
             etag_source_url
@@ -2261,8 +2280,11 @@ impl Database {
             None
         };
         self.run_write(move |conn| {
-            if keep_existing_validators {
-                conn.execute(
+            let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+            let eligible=tx.query_row("SELECT enabled FROM feeds WHERE id=?", [&feed_id], |r|r.get::<_,bool>(0)).optional().map_err(|e|e.to_string())?;
+            if eligible.is_none_or(|enabled|require_enabled && !enabled) {return Err("FeedUnavailable".into());}
+            let n=if keep_existing_validators {
+                tx.execute(
                     "UPDATE feeds SET
                         etag = COALESCE(?2, etag),
                         last_modified = COALESCE(?3, last_modified),
@@ -2275,9 +2297,9 @@ impl Database {
                      WHERE id = ?1",
                     params![feed_id, etag, last_modified, bound_source_url, fetched_at],
                 )
-                .map_err(|e| format!("Update feed 304 metadata failed: {e}"))?;
+                .map_err(|e| format!("Update feed 304 metadata failed: {e}"))?
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE feeds SET
                         etag = ?2,
                         last_modified = ?3,
@@ -2300,9 +2322,10 @@ impl Database {
                         fetched_at,
                     ],
                 )
-                .map_err(|e| format!("Update feed success metadata failed: {e}"))?;
-            }
-            Ok(())
+                .map_err(|e| format!("Update feed success metadata failed: {e}"))?
+            };
+            if n!=1 {return Err("FeedUnavailable".into())}
+            tx.commit().map_err(|e|e.to_string())
         })
         .await
     }
@@ -2394,7 +2417,7 @@ impl Database {
                                    AND (?5 = '' OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id AND fe.feed_id = ?5))
                                    AND (?6 = 0 OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id))
                                    AND (?7 = '' OR a.source_type = ?7)
-                                   AND a.is_stress = ?8",
+                                   AND a.is_stress = ?8 AND a.trashed_at IS NULL",
                                 params![
                                     fq,
                                     status_filter,
@@ -2416,7 +2439,7 @@ impl Database {
                                             a.published_at, a.clipped_at, a.updated_at, a.status, a.source_type,
                                             a.excerpt, a.word_count, a.reading_time_min, a.tags_json,
                                             a.lead_image_hash, a.is_starred, a.scroll_progress,
-                                            (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS h_cnt, a.content_revision, a.rowid
+                                            (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS h_cnt, a.content_revision, a.rowid,a.trash_generation,a.clip_frozen_at,a.media_pinned_at
                                      FROM articles_fts f
                                      CROSS JOIN articles a ON a.rowid = f.rowid
                                      WHERE articles_fts MATCH ?1
@@ -2425,7 +2448,7 @@ impl Database {
                                        AND (?5 = '' OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id AND fe.feed_id = ?5))
                                        AND (?6 = 0 OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id))
                                        AND (?7 = '' OR a.source_type = ?7)
-                                       AND a.is_stress = ?8
+                                       AND a.is_stress = ?8 AND a.trashed_at IS NULL
                                      ORDER BY bm25(articles_fts, 0.0, 5.0, 2.0, 1.0, 2.0), a.clipped_at DESC, a.id DESC
                                      LIMIT ?9 OFFSET ?10",
                                 )
@@ -2472,7 +2495,7 @@ impl Database {
                                    AND (?5 = '' OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id AND fe.feed_id = ?5))
                                    AND (?6 = 0 OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id))
                                    AND (?7 = '' OR a.source_type = ?7)
-                                   AND a.is_stress = ?8",
+                                   AND a.is_stress = ?8 AND a.trashed_at IS NULL",
                                 params![
                                     like_pat,
                                     status_filter,
@@ -2493,7 +2516,7 @@ impl Database {
                                         a.published_at, a.clipped_at, a.updated_at, a.status, a.source_type,
                                         a.excerpt, a.word_count, a.reading_time_min, a.tags_json,
                                         a.lead_image_hash, a.is_starred, a.scroll_progress,
-                                        (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS h_cnt, a.content_revision, a.rowid
+                                        (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS h_cnt, a.content_revision, a.rowid,a.trash_generation,a.clip_frozen_at,a.media_pinned_at
                                  FROM articles a
                                  WHERE (
                                      a.title LIKE ?1 ESCAPE '\\'
@@ -2506,7 +2529,7 @@ impl Database {
                                    AND (?5 = '' OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id AND fe.feed_id = ?5))
                                    AND (?6 = 0 OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id))
                                    AND (?7 = '' OR a.source_type = ?7)
-                                   AND a.is_stress = ?8
+                                   AND a.is_stress = ?8 AND a.trashed_at IS NULL
                                  ORDER BY a.clipped_at DESC, a.id DESC
                                  LIMIT ?9 OFFSET ?10",
                             )
@@ -2551,7 +2574,7 @@ impl Database {
                                AND (?4 = '' OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id AND fe.feed_id = ?4))
                                AND (?5 = 0 OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id))
                                AND (?6 = '' OR a.source_type = ?6)
-                               AND a.is_stress = ?7",
+                               AND a.is_stress = ?7 AND a.trashed_at IS NULL",
                             params![
                                 status_filter,
                                 tag_filter,
@@ -2576,14 +2599,14 @@ impl Database {
                                     a.published_at, a.clipped_at, a.updated_at, a.status, a.source_type,
                                     a.excerpt, a.word_count, a.reading_time_min, a.tags_json,
                                     a.lead_image_hash, a.is_starred, a.scroll_progress,
-                                    (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS h_cnt, a.content_revision, a.rowid
+                                    (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS h_cnt, a.content_revision, a.rowid,a.trash_generation,a.clip_frozen_at,a.media_pinned_at
                              FROM articles a
                              WHERE (?1 = 'all' OR (?1 = 'starred' AND a.is_starred = 1) OR a.status = ?1)
                                AND (?2 = '' OR a.tags_json LIKE ?3 ESCAPE '\\')
                                AND (?4 = '' OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id AND fe.feed_id = ?4))
                                AND (?5 = 0 OR EXISTS (SELECT 1 FROM feed_entries fe WHERE fe.article_id = a.id))
                                AND (?6 = '' OR a.source_type = ?6)
-                               AND a.is_stress = ?7
+                               AND a.is_stress = ?7 AND a.trashed_at IS NULL
                                AND (?8 IS NULL OR a.clipped_at < ?8 OR (a.clipped_at = ?8 AND a.id < ?9))
                              ORDER BY a.clipped_at DESC, a.id DESC
                              LIMIT ?10",
@@ -2653,6 +2676,7 @@ impl Database {
 
     pub async fn update_article(
         &self,
+        generation: i64,
         id: String,
         patch: UpdateArticlePatch,
     ) -> Result<ArticleDetail, String> {
@@ -2663,10 +2687,10 @@ impl Database {
 
         self.run_write(move |conn| {
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin update_article tx failed: {e}"))?;
 
-            let existing = load_article_detail_conn(&tx, &id)?
+            active(&tx,&id,generation)?;let existing = load_article_detail_conn(&tx, &id)?
                 .ok_or_else(|| format!("Article not found: {id}"))?;
             let rowid = existing.summary.rowid;
             let title_changed = patch
@@ -2684,6 +2708,7 @@ impl Database {
                 .unwrap_or(existing.summary.title);
             let new_status = patch.status.unwrap_or(existing.summary.status);
             let new_starred = patch.is_starred.unwrap_or(existing.summary.is_starred);
+            let tags_changed=patch.tags.as_ref().is_some_and(|t|t!=&existing.summary.tags);
             let new_tags = patch.tags.unwrap_or(existing.summary.tags);
             let tags_json = serde_json::to_string(&new_tags)
                 .map_err(|e| format!("Serialize tags failed: {e}"))?;
@@ -2700,6 +2725,7 @@ impl Database {
                     is_starred = ?3,
                     tags_json = ?4,
                     scroll_progress = ?5,
+                    media_pinned_at=CASE WHEN ?8 THEN coalesce(media_pinned_at,?7) ELSE media_pinned_at END,
                     user_edited = CASE WHEN ?6 != 0 THEN 1 ELSE user_edited END,
                     updated_at = ?7
                  WHERE id = ?1",
@@ -2710,14 +2736,14 @@ impl Database {
                     tags_json,
                     new_progress,
                     mark_edited,
-                    now,
+                    now, new_starred || title_changed || tags_changed || matches!(new_status.as_str(),"archive"|"library"),
                 ],
             )
             .map_err(|e| format!("Update article failed: {e}"))?;
 
             // Keep FTS5 100% consistent whenever title changes
             if title_changed {
-                tx.execute("UPDATE articles SET title=?2 WHERE id=?1 AND is_stress=0", params![id, new_title])
+                tx.execute("UPDATE articles SET title=?2 WHERE id=?1 AND is_stress=0 AND trashed_at IS NULL", params![id, new_title])
                     .map_err(|e| e.to_string())?;
                 tx.execute("UPDATE articles_fts SET title_tokens=?2 WHERE rowid=?1",
                     params![rowid, tokenize_to_index_string(&new_title)]).map_err(|e| e.to_string())?;
@@ -2731,32 +2757,11 @@ impl Database {
         .await
     }
 
-    pub async fn delete_article(&self, id: String) -> Result<(), String> {
-        self.run_write(move |conn| {
-            let tx = conn.transaction().map_err(|e| format!("Begin delete tx failed: {e}"))?;
-            tx.query_row("SELECT 1 FROM articles WHERE id=?1 AND is_stress=0", [&id], |_| Ok(()))
-                .map_err(|_| "找不到这篇文章".to_string())?;
-            tx.execute(
-                "DELETE FROM highlights_fts WHERE rowid IN (SELECT rowid FROM highlights WHERE article_id = ?1)",
-                params![id],
-            )
-            .map_err(|e| format!("Delete highlights_fts failed: {e}"))?;
-            tx.execute(
-                "DELETE FROM articles_fts WHERE rowid IN (SELECT rowid FROM articles WHERE id = ?1)",
-                params![id],
-            )
-            .map_err(|e| format!("Delete articles_fts failed: {e}"))?;
-            tx.execute("DELETE FROM articles WHERE id = ?1 AND is_stress=0", params![id])
-                .map_err(|e| format!("Delete article failed: {e}"))?;
-            // Runtime GC only prunes DB rows; shared SHA-256 disk files are reclaimed exclusively at startup.
-            let _ = prune_orphan_media_rows(&tx)?;
-            tx.commit().map_err(|e| format!("Commit delete failed: {e}"))?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn create_highlight(&self, input: CreateHighlightInput) -> Result<HighlightItem, String> {
+    pub async fn create_highlight(
+        &self,
+        generation: i64,
+        input: CreateHighlightInput,
+    ) -> Result<HighlightItem, String> {
         let color = validate_highlight_color(&input.color)?.to_string();
         let quote = input.quote.trim().to_string();
         if quote.is_empty() {
@@ -2788,16 +2793,19 @@ impl Database {
         {
             return Err("高亮选区范围无效".to_string());
         }
-        let expected_content_revision = input.expected_content_revision;
+        let expected_content_revision = input
+            .expected_content_revision
+            .ok_or("ExpectedContentRevisionRequired")?;
 
         let quote_tokens = tokenize_to_index_string(&quote);
         let note_tokens = tokenize_to_index_string(&note);
 
         self.run_write(move |conn| {
-            let tx = conn.transaction().map_err(|e| format!("Begin highlight tx failed: {e}"))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| format!("Begin highlight tx failed: {e}"))?;
+            active(&tx,&input.article_id,generation)?;
             let current_rev: Option<i64> = tx
                 .query_row(
-                    "SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0",
+                    "SELECT content_revision FROM articles WHERE id = ?1 AND is_stress=0 AND trashed_at IS NULL",
                     params![input.article_id],
                     |r| r.get(0),
                 )
@@ -2807,12 +2815,13 @@ impl Database {
             let current_rev = current_rev
                 .ok_or_else(|| format!("Article not found: {}", input.article_id))?;
 
-            if let Some(expected) = expected_content_revision {
-                if current_rev != expected {
+            {
+                if current_rev != expected_content_revision {
                     return Err("文章正文已更新，请重新划词后创建高亮".to_string());
                 }
             }
 
+            tx.execute("UPDATE articles SET media_pinned_at=coalesce(media_pinned_at,?2) WHERE id=?1",params![input.article_id,now]).map_err(|e|e.to_string())?;
             let has_overlap: bool = tx
                 .query_row(
                     "SELECT EXISTS(
@@ -2877,7 +2886,11 @@ impl Database {
         .await
     }
 
-    pub async fn update_highlight(&self, input: UpdateHighlightInput) -> Result<HighlightItem, String> {
+    pub async fn update_highlight(
+        &self,
+        generation: i64,
+        input: UpdateHighlightInput,
+    ) -> Result<HighlightItem, String> {
         let now = Utc::now().timestamp_millis();
         if let Some(ref c) = input.color {
             validate_highlight_color(c)?;
@@ -2885,12 +2898,15 @@ impl Database {
 
         self.run_write(move |conn| {
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin update highlight tx failed: {e}"))?;
+            if !lifecycle::check_highlight(&tx, &input.id, generation)? {
+                return Err("NotFound".into());
+            }
             let existing = load_highlight_conn(&tx, &input.id)?
                 .ok_or_else(|| format!("Highlight not found: {}", input.id))?;
             let rowid: i64 = tx
-                .query_row("SELECT rowid FROM highlights WHERE id = ?1 AND EXISTS (SELECT 1 FROM articles WHERE id=highlights.article_id AND is_stress=0)", params![input.id], |r| {
+                .query_row("SELECT rowid FROM highlights WHERE id = ?1 AND EXISTS (SELECT 1 FROM articles WHERE id=highlights.article_id AND is_stress=0 AND trashed_at IS NULL)", params![input.id], |r| {
                     r.get(0)
                 })
                 .map_err(|e| format!("Lookup highlight rowid failed: {e}"))?;
@@ -2926,16 +2942,19 @@ impl Database {
         .await
     }
 
-    pub async fn delete_highlight(&self, id: String) -> Result<bool, String> {
+    pub async fn delete_highlight(&self, generation: i64, id: String) -> Result<bool, String> {
         self.run_write(move |conn| {
-            let tx = conn.transaction().map_err(|e| format!("Begin del hl tx failed: {e}"))?;
-            tx.execute(
-                "DELETE FROM highlights_fts WHERE rowid IN (SELECT rowid FROM highlights WHERE id = ?1 AND EXISTS (SELECT 1 FROM articles WHERE id=highlights.article_id AND is_stress=0))",
-                params![id],
-            )
-            .map_err(|e| format!("Delete highlights_fts failed: {e}"))?;
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Begin del hl tx failed: {e}"))?;
+            // false means NotFound, never emit a successful deletion for it.
+            if !lifecycle::check_highlight(&tx, &id, generation)? {
+                return Ok(false);
+            }
+            tx.execute("DELETE FROM highlights_fts WHERE rowid IN (SELECT rowid FROM highlights WHERE id = ?1 AND EXISTS (SELECT 1 FROM articles WHERE id=highlights.article_id AND is_stress=0 AND trashed_at IS NULL))", params![id])
+                .map_err(|e| format!("Delete highlights_fts failed: {e}"))?;
             let affected = tx
-                .execute("DELETE FROM highlights WHERE id = ?1 AND EXISTS (SELECT 1 FROM articles WHERE id=highlights.article_id AND is_stress=0)", params![id])
+                .execute("DELETE FROM highlights WHERE id = ?1 AND EXISTS (SELECT 1 FROM articles WHERE id=highlights.article_id AND is_stress=0 AND trashed_at IS NULL)", params![id])
                 .map_err(|e| format!("Delete highlight failed: {e}"))?;
             tx.commit().map_err(|e| format!("Commit del hl failed: {e}"))?;
             Ok(affected > 0)
@@ -2971,7 +2990,7 @@ impl Database {
                                 "SELECT COUNT(*)
                                  FROM highlights_fts f
                                  CROSS JOIN highlights h ON h.rowid = f.rowid
-                                 JOIN articles a ON a.id=h.article_id AND a.is_stress=0
+                                 JOIN articles a ON a.id=h.article_id AND a.is_stress=0 AND a.trashed_at IS NULL
                                  WHERE highlights_fts MATCH ?1
                                    AND (?2 = '' OR h.article_id = ?2)
                                    AND (?3 = 'all' OR h.color = ?3)",
@@ -2986,10 +3005,10 @@ impl Database {
                                     "SELECT h.id, h.article_id, a.title, a.original_url, h.color, h.quote,
                                             h.prefix, h.suffix, h.paragraph_index, h.end_paragraph_index,
                                             h.start_offset, h.end_offset, h.note, h.tags_json,
-                                            h.created_at, h.updated_at, a.rowid
+                                            h.created_at, h.updated_at, a.rowid,a.trash_generation
                                      FROM highlights_fts f
                                      CROSS JOIN highlights h ON h.rowid = f.rowid
-                                     JOIN articles a ON a.id = h.article_id AND a.is_stress=0
+                                     JOIN articles a ON a.id = h.article_id AND a.is_stress=0 AND a.trashed_at IS NULL
                                      WHERE highlights_fts MATCH ?1
                                        AND (?2 = '' OR h.article_id = ?2)
                                        AND (?3 = 'all' OR h.color = ?3)
@@ -3016,7 +3035,7 @@ impl Database {
                             .query_row(
                                 "SELECT COUNT(*)
                                  FROM highlights h
-                                 JOIN articles a ON a.id = h.article_id AND a.is_stress=0
+                                 JOIN articles a ON a.id = h.article_id AND a.is_stress=0 AND a.trashed_at IS NULL
                                  WHERE (
                                      h.quote LIKE ?1 ESCAPE '\\'
                                      OR h.note LIKE ?1 ESCAPE '\\'
@@ -3034,9 +3053,9 @@ impl Database {
                                 "SELECT h.id, h.article_id, a.title, a.original_url, h.color, h.quote,
                                         h.prefix, h.suffix, h.paragraph_index, h.end_paragraph_index,
                                         h.start_offset, h.end_offset, h.note, h.tags_json,
-                                        h.created_at, h.updated_at, a.rowid
+                                        h.created_at, h.updated_at, a.rowid,a.trash_generation
                                  FROM highlights h
-                                 JOIN articles a ON a.id = h.article_id AND a.is_stress=0
+                                 JOIN articles a ON a.id = h.article_id AND a.is_stress=0 AND a.trashed_at IS NULL
                                  WHERE (
                                      h.quote LIKE ?1 ESCAPE '\\'
                                      OR h.note LIKE ?1 ESCAPE '\\'
@@ -3066,7 +3085,7 @@ impl Database {
                     total_count = conn
                         .query_row(
                             "SELECT COUNT(*) FROM highlights h
-                             JOIN articles a ON a.id=h.article_id AND a.is_stress=0
+                             JOIN articles a ON a.id=h.article_id AND a.is_stress=0 AND a.trashed_at IS NULL
                              WHERE (?1 = '' OR h.article_id = ?1)
                                AND (?2 = 'all' OR h.color = ?2)",
                             params![article_id, color],
@@ -3084,9 +3103,9 @@ impl Database {
                         "SELECT h.id, h.article_id, a.title, a.original_url, h.color, h.quote,
                                 h.prefix, h.suffix, h.paragraph_index, h.end_paragraph_index,
                                 h.start_offset, h.end_offset, h.note, h.tags_json,
-                                h.created_at, h.updated_at, a.rowid
+                                h.created_at, h.updated_at, a.rowid,a.trash_generation
                          FROM highlights h
-                         JOIN articles a ON a.id = h.article_id AND a.is_stress=0
+                         JOIN articles a ON a.id = h.article_id AND a.is_stress=0 AND a.trashed_at IS NULL
                          WHERE (?1 = '' OR h.article_id = ?1)
                            AND (?2 = 'all' OR h.color = ?2)
                          {order_clause}
@@ -3809,8 +3828,8 @@ fn insert_pending_media_rows_tx(
 
 const MEDIA_ACCESS_SQL: &str = "SELECT EXISTS (
     SELECT 1 FROM article_media m CROSS JOIN articles a ON a.id=m.article_id
-    WHERE m.sha256=?1 AND a.is_stress=0
-) OR EXISTS (SELECT 1 FROM articles WHERE lead_image_hash=?1 AND is_stress=0)";
+    WHERE m.sha256=?1 AND a.is_stress=0 AND a.trashed_at IS NULL
+) OR EXISTS (SELECT 1 FROM articles WHERE likelihood(lead_image_hash=?1,0.000001) AND is_stress=0 AND trashed_at IS NULL)";
 
 const DISPLAY_PREFIX: usize = 8192;
 
@@ -4182,11 +4201,21 @@ pub(crate) fn is_significantly_richer_content(old_md: &str, new_md: &str) -> boo
     words_richer || chars_richer
 }
 
+#[cfg(test)]
+thread_local! {static GC_CALLS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
 fn run_startup_media_gc(conn: &mut Connection, media_root: &Path) {
     let live_hashes_res: Result<HashSet<String>, String> = (|| {
         let tx = conn
             .transaction()
             .map_err(|e| format!("Begin startup media GC tx failed: {e}"))?;
+        if tx
+            .prepare("PRAGMA foreign_key_check")
+            .and_then(|mut q| q.exists([]))
+            .map_err(|e| e.to_string())?
+        {
+            return Err("GC: foreign key violation".into());
+        }
+        schema::verify_media(&tx, None)?;
         let _ = prune_orphan_media_rows(&tx)?;
         let mut stmt = tx
             .prepare("SELECT sha256 FROM media_assets")
@@ -4204,6 +4233,8 @@ fn run_startup_media_gc(conn: &mut Connection, media_root: &Path) {
 
     match live_hashes_res {
         Ok(live_hashes) => {
+            #[cfg(test)]
+            GC_CALLS.set(GC_CALLS.get() + 1);
             let _ = gc_unreferenced_media_files(media_root, &live_hashes);
         }
         Err(err) => {
@@ -4265,14 +4296,14 @@ fn prune_orphan_media_rows(tx: &Connection) -> Result<Vec<String>, String> {
         .prepare(
             "SELECT m.sha256 FROM media_assets m
              WHERE NOT EXISTS (SELECT 1 FROM article_media am WHERE am.sha256 = m.sha256)
-               AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.lead_image_hash = m.sha256)",
+               AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.lead_image_hash = m.sha256) AND NOT EXISTS (SELECT 1 FROM article_media_holds h WHERE h.sha256=m.sha256)",
         )
         .map_err(|e| format!("Query orphan media failed: {e}"))?;
     let hashes: Vec<String> = stmt
         .query_map([], |r| r.get(0))
         .map_err(|e| format!("Map orphan media failed: {e}"))?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
     drop(stmt);
 
     for sha in &hashes {
@@ -4352,7 +4383,13 @@ fn ensure_column(conn: &Connection, table: &str, col: &str, alter_sql: &str) -> 
     Ok(())
 }
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub(crate) mod backup;
+pub(crate) mod export;
+pub(crate) mod lifecycle;
+mod media_refs;
+mod schema;
+use lifecycle::active;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 fn run_migrations(conn: &mut Connection) -> Result<(), String> {
     // 0. Check schema version FIRST — strictly refuse opening/downgrading future-version databases!
@@ -4366,98 +4403,18 @@ fn run_migrations(conn: &mut Connection) -> Result<(), String> {
         ));
     }
 
+    if user_version == 4 {
+        return Ok(());
+    }
+    if schema::is_new(conn)? {
+        if user_version != 0 {
+            return Err("Empty database with nonzero schema version".into());
+        }
+        return schema::initialize(conn, true);
+    }
     // 1. Create base tables (no indexes on migrated columns yet so legacy v1 DBs never fail!)
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS articles (
-            id TEXT PRIMARY KEY,
-            canonical_url TEXT NOT NULL UNIQUE,
-            original_url TEXT NOT NULL,
-            title TEXT NOT NULL,
-            author TEXT,
-            site_name TEXT,
-            published_at TEXT,
-            clipped_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'inbox',
-            source_type TEXT NOT NULL DEFAULT 'clip',
-            excerpt TEXT NOT NULL DEFAULT '',
-            content_markdown TEXT NOT NULL,
-            content_html TEXT NOT NULL DEFAULT '',
-            word_count INTEGER NOT NULL DEFAULT 0,
-            reading_time_min INTEGER NOT NULL DEFAULT 1,
-            tags_json TEXT NOT NULL DEFAULT '[]',
-            lead_image_hash TEXT,
-            is_starred INTEGER NOT NULL DEFAULT 0,
-            scroll_progress REAL NOT NULL DEFAULT 0.0,
-            user_edited INTEGER NOT NULL DEFAULT 0,
-            is_stress INTEGER NOT NULL DEFAULT 0,
-            content_revision INTEGER NOT NULL DEFAULT 1,
-            obsidian_article_path TEXT,
-            obsidian_notes_path TEXT,
-            obsidian_synced_at INTEGER
-        );
-
-        CREATE TABLE IF NOT EXISTS highlights (
-            id TEXT PRIMARY KEY,
-            article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-            color TEXT NOT NULL DEFAULT 'amber',
-            quote TEXT NOT NULL,
-            prefix TEXT NOT NULL DEFAULT '',
-            suffix TEXT NOT NULL DEFAULT '',
-            paragraph_index INTEGER NOT NULL DEFAULT 0,
-            end_paragraph_index INTEGER NOT NULL DEFAULT 0,
-            start_offset INTEGER NOT NULL DEFAULT 0,
-            end_offset INTEGER NOT NULL DEFAULT 0,
-            note TEXT NOT NULL DEFAULT '',
-            tags_json TEXT NOT NULL DEFAULT '[]',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS media_assets (
-            sha256 TEXT PRIMARY KEY,
-            original_url TEXT NOT NULL,
-            mime_type TEXT NOT NULL,
-            byte_size INTEGER NOT NULL,
-            width INTEGER NOT NULL DEFAULT 0,
-            height INTEGER NOT NULL DEFAULT 0,
-            original_rel_path TEXT NOT NULL,
-            preview_rel_path TEXT NOT NULL,
-            picgo_url TEXT,
-            picgo_uploaded_at INTEGER,
-            created_at INTEGER NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS article_media (
-            article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-            original_url TEXT NOT NULL,
-            sha256 TEXT NOT NULL REFERENCES media_assets(sha256) ON DELETE CASCADE,
-            PRIMARY KEY (article_id, original_url)
-        );
-
-        CREATE TABLE IF NOT EXISTS settings (
-            key TEXT PRIMARY KEY,
-            value_json TEXT NOT NULL
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
-            article_id UNINDEXED,
-            title_tokens,
-            excerpt_tokens,
-            content_tokens,
-            author_tokens,
-            tokenize='unicode61'
-        );
-
-        CREATE VIRTUAL TABLE IF NOT EXISTS highlights_fts USING fts5(
-            highlight_id UNINDEXED,
-            article_id UNINDEXED,
-            quote_tokens,
-            note_tokens,
-            tokenize='unicode61'
-        );",
-    )
-    .map_err(|e| format!("Base table creation failed: {e}"))?;
+    conn.execute_batch(schema::LEGACY)
+        .map_err(|e| format!("Base table creation failed: {e}"))?;
 
     // 2. Strictly isolated v1 -> v2 migration block: existing v2 DBs NEVER re-run legacy
     //    highlight backfills, user_edited heuristics, or full FTS rebuilds!
@@ -4616,57 +4573,8 @@ fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             .transaction()
             .map_err(|e| format!("Begin v3 migration tx failed: {e}"))?;
 
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS feeds (
-                id TEXT PRIMARY KEY,
-                url TEXT NOT NULL,
-                canonical_feed_url TEXT NOT NULL UNIQUE,
-                site_url TEXT,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                folder TEXT NOT NULL DEFAULT '',
-                fetch_interval_min INTEGER NOT NULL DEFAULT 30,
-                fetch_full_text INTEGER NOT NULL DEFAULT 0,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                etag TEXT,
-                last_modified TEXT,
-                etag_source_url TEXT,
-                last_fetched_at INTEGER,
-                last_success_at INTEGER,
-                last_error TEXT,
-                consecutive_errors INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS feed_entries (
-                feed_id TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
-                guid TEXT NOT NULL,
-                article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-                published_at TEXT,
-                fetched_at INTEGER NOT NULL,
-                PRIMARY KEY (feed_id, guid)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_feed_entries_article ON feed_entries(article_id);
-            CREATE INDEX IF NOT EXISTS idx_feed_entries_feed_fetched ON feed_entries(feed_id, fetched_at DESC);
-
-            CREATE TABLE IF NOT EXISTS article_pending_media (
-                article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-                content_revision INTEGER NOT NULL,
-                original_url TEXT NOT NULL,
-                referrer_url TEXT,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                next_retry_at INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT,
-                created_at INTEGER NOT NULL,
-                PRIMARY KEY (article_id, content_revision, original_url)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_article_pending_media_due
-                ON article_pending_media(next_retry_at, created_at);",
-        )
-        .map_err(|e| format!("Create v3 RSS tables failed: {e}"))?;
+        tx.execute_batch(schema::RSS)
+            .map_err(|e| format!("Create v3 RSS tables failed: {e}"))?;
 
         ensure_column(
             &tx,
@@ -4697,10 +4605,11 @@ fn run_migrations(conn: &mut Connection) -> Result<(), String> {
             ));
         }
 
-        tx.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", 3_i64)
             .map_err(|e| format!("Update user_version to 3 failed: {e}"))?;
         tx.commit()
             .map_err(|e| format!("Commit v3 migration failed: {e}"))?;
+        schema::checkpoint("v3");
     }
 
     // Smooth additive upgrades for already-v3 databases created prior to etag_source_url / article_pending_media
@@ -4710,44 +4619,12 @@ fn run_migrations(conn: &mut Connection) -> Result<(), String> {
         "etag_source_url",
         "ALTER TABLE feeds ADD COLUMN etag_source_url TEXT",
     )?;
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS article_media_order (
-            article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-            content_revision INTEGER NOT NULL,
-            position INTEGER NOT NULL,
-            original_url TEXT NOT NULL,
-            PRIMARY KEY (article_id, content_revision, position)
-        );
-        CREATE TABLE IF NOT EXISTS article_pending_media (
-            article_id TEXT NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
-            content_revision INTEGER NOT NULL,
-            original_url TEXT NOT NULL,
-            referrer_url TEXT,
-            attempt_count INTEGER NOT NULL DEFAULT 0,
-            next_retry_at INTEGER NOT NULL DEFAULT 0,
-            last_error TEXT,
-            created_at INTEGER NOT NULL,
-            PRIMARY KEY (article_id, content_revision, original_url)
-        );
-        CREATE INDEX IF NOT EXISTS idx_media_sha_article ON article_media(sha256,article_id);
-        CREATE INDEX IF NOT EXISTS idx_visible_cover ON articles(lead_image_hash) WHERE is_stress=0;
-        CREATE INDEX IF NOT EXISTS idx_article_pending_media_due
-            ON article_pending_media(next_retry_at, created_at);",
-    )
-    .map_err(|e| format!("Ensure article_pending_media table failed: {e}"))?;
-
-    seed_welcome_article_if_empty(conn)?;
-    Ok(())
+    conn.execute_batch(schema::COMPAT)
+        .map_err(|e| e.to_string())?;
+    schema::upgrade(conn)
 }
 
-fn seed_welcome_article_if_empty(conn: &mut Connection) -> Result<(), String> {
-    let count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM articles", [], |row| row.get(0))
-        .unwrap_or(0);
-    if count > 0 {
-        return Ok(());
-    }
-
+fn seed_welcome(tx: &Connection) -> Result<(), String> {
     let now = Utc::now().timestamp_millis();
     let id = Uuid::new_v4().to_string();
     let title = "欢迎来到 Kuu · 本地优先的静心阅读空间";
@@ -4768,22 +4645,23 @@ fn seed_welcome_article_if_empty(conn: &mut Connection) -> Result<(), String> {
 "#;
 
     let (wc, rt) = estimate_reading_stats(md);
-    let tx = conn.transaction().map_err(|e| format!("Seed tx failed: {e}"))?;
+
     tx.execute(
         "INSERT INTO articles (
             id, canonical_url, original_url, title, author, site_name, published_at,
             clipped_at, updated_at, status, source_type, excerpt, content_markdown,
             content_html, word_count, reading_time_min, tags_json, is_starred,
-            scroll_progress, user_edited, is_stress
+            scroll_progress, user_edited, is_stress,media_pinned_at,clip_frozen_at
         ) VALUES (?1, 'https://kuu.local/welcome', 'https://kuu.local/welcome', ?2, 'Kuu', 'kuu.local', '2026-12-27',
-                  ?3, ?3, 'inbox', 'manual', ?4, ?5, '', ?6, ?7, '[\"指南\",\"禅意\"]', 1, 0.0, 0, 0)",
+                  ?3, ?3, 'inbox', 'manual', ?4, ?5, '', ?6, ?7, '[\"指南\",\"禅意\"]', 1, 0.0, 0, 0,?3,?3)",
         params![id, title, now, excerpt, md, wc, rt],
     )
     .map_err(|e| format!("Seed article failed: {e}"))?;
     let a_rowid = tx.last_insert_rowid();
+    schema::checkpoint("seed");
 
     let md_tokens = tokenize_to_index_string(md);
-    rebuild_article_fts_conn(&tx, a_rowid, &id, title, excerpt, &md_tokens, "Kuu")?;
+    rebuild_article_fts_conn(tx, a_rowid, &id, title, excerpt, &md_tokens, "Kuu")?;
 
     let hid = Uuid::new_v4().to_string();
     // markdown-it renders `<blockquote>\n<p>...</p>\n</blockquote>`, so TreeWalker sees a leading "\n" text node
@@ -4817,7 +4695,6 @@ fn seed_welcome_article_if_empty(conn: &mut Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("Seed highlight FTS failed: {e}"))?;
 
-    tx.commit().map_err(|e| format!("Commit seed failed: {e}"))?;
     Ok(())
 }
 
@@ -4831,6 +4708,9 @@ fn map_article_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArticleS
         display_excerpt: clean_excerpt(&excerpt),
         content_revision: row.get(19)?,
         rowid: row.get(20)?,
+        trash_generation: row.get(21)?,
+        clip_frozen_at: row.get(22)?,
+        media_pinned_at: row.get(23)?,
         id: row.get(0)?,
         canonical_url: row.get(1)?,
         original_url: row.get(2)?,
@@ -4862,6 +4742,7 @@ fn map_highlight_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HighlightItem>
     Ok(HighlightItem {
         article_display_title: String::new(),
         article_rowid: row.get(16)?,
+        trash_generation: row.get(17)?,
         id: row.get(0)?,
         article_id: row.get(1)?,
         article_title: row.get(2)?,
@@ -4919,7 +4800,7 @@ fn load_feed_record_conn(conn: &Connection, id: &str) -> Result<Option<FeedRecor
                 (SELECT COUNT(DISTINCT fe.article_id)
                  FROM feed_entries fe
                  JOIN articles a ON a.id = fe.article_id
-                 WHERE fe.feed_id = f.id AND a.is_stress = 0) AS article_count,
+                 WHERE fe.feed_id = f.id AND a.is_stress = 0 AND a.trashed_at IS NULL) AS article_count,
                 f.created_at, f.updated_at, f.etag_source_url
          FROM feeds f
          WHERE f.id = ?1",
@@ -4977,20 +4858,20 @@ fn load_article_detail_conn(conn: &Connection, id: &str) -> Result<Option<Articl
                     a.excerpt, a.word_count, a.reading_time_min, a.tags_json,
                     a.lead_image_hash, a.is_starred, a.scroll_progress,
                     (SELECT COUNT(*) FROM highlights h WHERE h.article_id = a.id) AS h_cnt,
-                    a.content_revision, a.rowid, a.content_markdown, a.content_html,
+                    a.content_revision, a.rowid,a.trash_generation,a.clip_frozen_at,a.media_pinned_at, a.content_markdown, a.content_html,
                     a.obsidian_article_path, a.obsidian_notes_path, a.obsidian_synced_at
              FROM articles a
-             WHERE a.id = ?1 AND a.is_stress=0",
+             WHERE a.id = ?1 AND a.is_stress=0 AND a.trashed_at IS NULL",
             params![id],
             |row| {
                 let summary = map_article_summary_row(row)?;
                 Ok((
                     summary,
-                    row.get::<_, String>(21)?,
-                    row.get::<_, String>(22)?,
-                    row.get::<_, Option<String>>(23)?,
-                    row.get::<_, Option<String>>(24)?,
-                    row.get::<_, Option<i64>>(25)?,
+                    row.get::<_, String>(24)?,
+                    row.get::<_, String>(25)?,
+                    row.get::<_, Option<String>>(26)?,
+                    row.get::<_, Option<String>>(27)?,
+                    row.get::<_, Option<i64>>(28)?,
                 ))
             },
         )
@@ -5028,9 +4909,9 @@ fn load_highlight_conn(conn: &Connection, id: &str) -> Result<Option<HighlightIt
         "SELECT h.id, h.article_id, a.title, a.original_url, h.color, h.quote,
                 h.prefix, h.suffix, h.paragraph_index, h.end_paragraph_index,
                 h.start_offset, h.end_offset, h.note, h.tags_json,
-                h.created_at, h.updated_at, a.rowid
+                h.created_at, h.updated_at, a.rowid,a.trash_generation
          FROM highlights h
-         JOIN articles a ON a.id = h.article_id AND a.is_stress=0
+         JOIN articles a ON a.id = h.article_id AND a.is_stress=0 AND a.trashed_at IS NULL
          WHERE h.id = ?1",
         params![id],
         map_highlight_row,
@@ -5051,7 +4932,7 @@ fn project_saved_highlight(conn: &Connection, item: &mut HighlightItem) {
     let result = (|| -> Result<(), String> {
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.query_row(
-            "SELECT 1 FROM articles WHERE rowid=?1 AND id=?2 AND is_stress=0",
+            "SELECT 1 FROM articles WHERE rowid=?1 AND id=?2 AND is_stress=0 AND trashed_at IS NULL",
             params![item.article_rowid, item.article_id],
             |_| Ok(()),
         )
@@ -5067,6 +4948,504 @@ fn project_saved_highlight(conn: &Connection, item: &mut HighlightItem) {
 mod tests {
     use super::*;
 
+    async fn subscription(db: &Database) -> RssIngestArticle {
+        let feed = db
+            .create_feed(NewFeedRecord {
+                id: None,
+                url: "https://example.com/rss".into(),
+                canonical_feed_url: "https://example.com/rss".into(),
+                site_url: None,
+                title: "Feed".into(),
+                description: String::new(),
+                folder: String::new(),
+                fetch_interval_min: 30,
+                fetch_full_text: true,
+            })
+            .await
+            .unwrap()
+            .0;
+        RssIngestArticle {
+            feed_id: feed.id,
+            guid: "g".into(),
+            canonical_url: "https://example.com/post".into(),
+            original_url: "https://example.com/post".into(),
+            title: "标题".into(),
+            author: None,
+            site_name: None,
+            published_at: None,
+            excerpt: "摘要".into(),
+            content_markdown: "摘要".into(),
+            content_html: String::new(),
+            clipped_at: 1,
+            pending_image_urls: vec![],
+            referrer_url: None,
+            initial_pending_retry_at: 0,
+        }
+    }
+    async fn insert_subscription(db: &Database, item: RssIngestArticle) -> String {
+        let RssUpsertOutcome::Inserted { article_id, .. } =
+            db.upsert_rss_item(item, false).await.unwrap()
+        else {
+            panic!()
+        };
+        article_id
+    }
+
+    #[tokio::test]
+    async fn rss_double_insert_and_confirmation_recheck() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            Database::open(dir.path()).unwrap(),
+            Database::open(dir.path()).unwrap(),
+        );
+        let item = subscription(&a).await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let insert = |db: Database| {
+            let gate = barrier.clone();
+            let item = item.clone();
+            tokio::spawn(async move {
+                gate.wait().await;
+                db.upsert_rss_item(item, false).await.unwrap()
+            })
+        };
+        let (x, y) = tokio::join!(insert(a.clone()), insert(b.clone()));
+        match (x.unwrap(), y.unwrap()) {
+            (
+                RssUpsertOutcome::Duplicate { article_id: a },
+                RssUpsertOutcome::Inserted { article_id: b, .. },
+            )
+            | (
+                RssUpsertOutcome::Inserted { article_id: b, .. },
+                RssUpsertOutcome::Duplicate { article_id: a },
+            ) => assert_eq!(a, b),
+            pair => panic!("{pair:?}"),
+        }
+        let c = Connection::open(&a.inner.db_path).unwrap();
+        let id: String = c
+            .query_row("SELECT id FROM articles WHERE source_type='rss'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        c.execute("WITH RECURSIVE n(i) AS(SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2001)
+        INSERT INTO highlights(id,article_id,quote,note,created_at,updated_at) SELECT 'note'||i,?,'q',CASE WHEN i=1 THEN ' 批注 ' ELSE '  ' END,i,i FROM n",[&id]).unwrap();
+        c.execute("INSERT INTO highlights_fts(rowid,highlight_id,article_id) SELECT rowid,id,article_id FROM highlights WHERE article_id=?", [&id]).unwrap();
+        let preview = a.delete_preview(id.clone(), 0).await.unwrap();
+        assert_eq!((preview.highlights, preview.notes), (2001, 1));
+        b.update_highlight(
+            0,
+            UpdateHighlightInput {
+                id: "note1".into(),
+                color: None,
+                note: Some("更改".into()),
+                tags: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(a.delete_article(preview).await.unwrap_err(), "TrashChanged");
+        let old = a
+            .delete_article(a.delete_preview(id, 0).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(a.purge(vec![old], false).await.unwrap(), 1);
+        schema::verify(&c).unwrap();
+    }
+    #[tokio::test]
+    async fn lifecycle_dual_keys_restore_and_return() {
+        use RssUpsertOutcome::*;
+        let t = tempfile::tempdir().unwrap();
+        let db = Database::open(t.path()).unwrap();
+        let other = Database::open(t.path()).unwrap();
+        let item = subscription(&db).await;
+        let x = insert_subscription(&db, item.clone()).await;
+        let p = db.delete_preview(x.clone(), 0).await.unwrap();
+        assert!(p.subscribed);
+        let old = db.delete_article(p.clone()).await.unwrap();
+        assert_eq!(other.delete_article(p).await.unwrap(), old);
+        assert!(db.get_article(x.clone()).await.unwrap().is_none());
+        assert_eq!(
+            db.get_rss_stats().await.unwrap().total_subscribed_articles,
+            0
+        );
+        let mut changed = item.clone();
+        changed.guid = "new".into();
+        let mut moved = item.clone();
+        moved.canonical_url = "https://example.com/new".into();
+        for entry in [item.clone(), changed.clone(), moved] {
+            assert_eq!(
+                db.upsert_rss_item(entry, false).await.unwrap(),
+                SkippedTrashed
+            )
+        }
+        let y = db
+            .upsert_clip(ClipOrigin::Browser, clip(&item.original_url))
+            .await
+            .unwrap()
+            .article
+            .summary;
+        assert_ne!(x, y.id);
+        assert!(y.clip_frozen_at.is_some());
+        assert_eq!(
+            db.restore(x.clone(), 1).await.unwrap_err(),
+            "RestoreConflict"
+        );
+        assert_eq!(
+            db.upsert_rss_item(item.clone(), false).await.unwrap(),
+            SkippedConflict
+        );
+        assert_eq!(
+            db.upsert_rss_item(changed, false).await.unwrap(),
+            LinkedExisting {
+                article_id: y.id.clone()
+            }
+        );
+        assert_eq!(
+            other.trash_page(None, None).await.unwrap(),
+            vec![old.clone()]
+        );
+        assert_eq!(db.purge(vec![old], false).await.unwrap(), 1);
+        assert_eq!(
+            db.upsert_rss_item(item.clone(), false).await.unwrap(),
+            Duplicate {
+                article_id: y.id.clone()
+            }
+        );
+        let y = db
+            .delete_article(db.delete_preview(y.id, 0).await.unwrap())
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(
+            db.purge(vec![y.clone()], false),
+            other.purge(vec![y], false)
+        );
+        assert_eq!(a.unwrap() + b.unwrap(), 1);
+        let z = insert_subscription(&db, item.clone()).await;
+        assert_ne!(z, x);
+        assert_eq!(
+            db.upsert_rss_item(item, false).await.unwrap(),
+            Duplicate { article_id: z }
+        );
+    }
+    #[tokio::test]
+    async fn same_url_concurrent_restore_and_old_batch_do_not_erase_the_winner() {
+        let t = tempfile::tempdir().unwrap();
+        let a = Database::open(t.path()).unwrap();
+        let b = Database::open(t.path()).unwrap();
+        let item = subscription(&a).await;
+        let x = insert_subscription(&a, item.clone()).await;
+        let first = a
+            .delete_article(a.delete_preview(x.clone(), 0).await.unwrap())
+            .await
+            .unwrap();
+        let y = b
+            .upsert_clip(ClipOrigin::Browser, clip(&item.original_url))
+            .await
+            .unwrap()
+            .article
+            .summary
+            .id;
+        let second = b
+            .delete_article(b.delete_preview(y.clone(), 0).await.unwrap())
+            .await
+            .unwrap();
+        let gate = Arc::new(tokio::sync::Barrier::new(2));
+        let race = |db: Database, id: String| {
+            let gate = gate.clone();
+            tokio::spawn(async move {
+                gate.wait().await;
+                db.restore(id, 1).await
+            })
+        };
+        let (left, right) = tokio::join!(race(a.clone(), x.clone()), race(b.clone(), y.clone()));
+        let winner = match (left.unwrap(), right.unwrap()) {
+            (Ok(()), Err(e)) if e == "RestoreConflict" => x,
+            (Err(e), Ok(())) if e == "RestoreConflict" => y,
+            result => panic!("{result:?}"),
+        };
+        let current = a
+            .delete_article(a.delete_preview(winner.clone(), 1).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(current.trash_generation, 2);
+        assert_eq!(b.purge(vec![first, second], false).await.unwrap(), 1);
+        assert_eq!(a.trash_page(None, None).await.unwrap(), vec![current]);
+        b.restore(winner.clone(), 2).await.unwrap();
+        assert!(a.get_article(winner).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn highlight_delete_after_external_purge_is_not_a_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Database::open(tmp.path()).unwrap();
+        let other = Database::open(tmp.path()).unwrap();
+        let h = db
+            .list_highlights(serde_json::from_str("{}").unwrap())
+            .await
+            .unwrap()
+            .items
+            .remove(0);
+        let patch = || UpdateHighlightInput {
+            id: h.id.clone(),
+            note: Some("\u{85}\u{feff}文字\u{85}".into()),
+            color: None,
+            tags: None,
+        };
+        assert_eq!(
+            db.update_highlight(0, patch()).await.unwrap().note,
+            "\u{feff}文字"
+        );
+        let preview = other.delete_preview(h.article_id.clone(), 0).await.unwrap();
+        let item = other.delete_article(preview).await.unwrap();
+        assert_eq!(
+            db.delete_highlight(0, h.id.clone()).await.unwrap_err(),
+            "StaleGeneration"
+        );
+        assert_eq!(other.purge(vec![item], false).await.unwrap(), 1);
+        assert!(!db.delete_highlight(0, h.id.clone()).await.unwrap());
+        assert_eq!(
+            db.update_highlight(0, patch()).await.unwrap_err(),
+            "NotFound"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_callbacks_leave_restored_rows_and_pending_untouched() {
+        let t = tempfile::tempdir().unwrap();
+        let db = Database::open(t.path()).unwrap();
+        let other = Database::open(t.path()).unwrap();
+        let a = db
+            .list_articles(Default::default())
+            .await
+            .unwrap()
+            .items
+            .remove(0);
+        let id = a.id;
+        let h = db
+            .list_highlights(serde_json::from_str("{}").unwrap())
+            .await
+            .unwrap()
+            .items
+            .remove(0);
+        let image = generate_synthetic_stress_image(db.media_root(), 9).unwrap();
+        let url = "https://cdn.example.org/image.png".to_string();
+        let (ready, start) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let worker = {
+            let id = id.clone();
+            let url = url.clone();
+            let db = db.clone();
+            tokio::spawn(async move {
+                let p = db.delete_preview(id.clone(), 0).await.unwrap();
+                ready.send(p.clone()).unwrap();
+                wait.await.unwrap();
+                assert_eq!(db.delete_article(p).await.unwrap_err(), "StaleGeneration");
+                assert_eq!(
+                    db.delete_highlight(0, h.id.clone()).await.unwrap_err(),
+                    "StaleGeneration"
+                );
+                let input=serde_json::from_value(serde_json::json!({"articleId":id,"color":"amber","quote":"正文","prefix":"","suffix":"","paragraphIndex":0,"startOffset":0,"endOffset":2,"expectedContentRevision":1})).unwrap();
+                assert_eq!(
+                    db.create_highlight(0, input).await.unwrap_err(),
+                    "StaleGeneration"
+                );
+                assert_eq!(
+                    db.update_highlight(
+                        0,
+                        UpdateHighlightInput {
+                            id: h.id,
+                            color: Some("amber".into()),
+                            note: Some("lost".into()),
+                            tags: None
+                        }
+                    )
+                    .await
+                    .unwrap_err(),
+                    "StaleGeneration"
+                );
+                assert_eq!(db.update_article(0,id.clone(),serde_json::from_str(r#"{"isStarred":false,"title":"old","status":"archive","tags":["x"],"scrollProgress":0.2}"#).unwrap()).await.unwrap_err(),"StaleGeneration");
+                let mut image = image;
+                image.original_url = url.clone();
+                assert_eq!(
+                    db.attach_downloaded_media(0, id.clone(), 1, image, MediaJobKind::Manual)
+                        .await
+                        .unwrap_err(),
+                    "StaleGeneration"
+                );
+                for permanent in [true, false] {
+                    assert_eq!(
+                        db.record_pending_media_failure(
+                            0,
+                            id.clone(),
+                            1,
+                            url.clone(),
+                            "err".into(),
+                            permanent
+                        )
+                        .await
+                        .unwrap_err(),
+                        "StaleGeneration"
+                    )
+                }
+                assert_eq!(
+                    db.enqueue_pending_media_rows(
+                        0,
+                        id.clone(),
+                        1,
+                        vec!["https://cdn.site.org/other".into()],
+                        None,
+                        true
+                    )
+                    .await
+                    .unwrap_err(),
+                    "StaleGeneration"
+                );
+            })
+        };
+        let p = start.await.unwrap();
+        let old = other.delete_article(p.clone()).await.unwrap();
+        for search in [None, Some("空".into()), Some("kuu".into())] {
+            assert_eq!(
+                db.list_articles(ArticleListQuery {
+                    status: Some("all".into()),
+                    search: search.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .total_count,
+                0
+            );
+            assert_eq!(
+                db.list_highlights(
+                    serde_json::from_value(serde_json::json!({"search":search})).unwrap()
+                )
+                .await
+                .unwrap()
+                .total_count,
+                0
+            );
+        }
+        other.restore(id.clone(), 1).await.unwrap();
+        db.enqueue_pending_media_rows(1, id.clone(), 1, vec![url.clone()], None, false)
+            .await
+            .unwrap();
+        let c = Connection::open(t.path().join("kuu.sqlite")).unwrap();
+        let before = schema::children(&c).unwrap();
+        let article_before = backup::business_digest(&c, true).unwrap();
+        release.send(()).unwrap();
+        worker.await.unwrap();
+        assert_eq!(article_before, backup::business_digest(&c, true).unwrap());
+        assert_eq!(before, schema::children(&c).unwrap());
+        let fresh = db
+            .delete_article(db.delete_preview(id.clone(), 1).await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fresh.trash_generation, 2);
+        assert_eq!(other.purge(vec![old], false).await.unwrap(), 0);
+        assert_eq!(db.purge(vec![fresh.clone()], true).await.unwrap(), 0);
+        c.execute("UPDATE articles SET trashed_at=1", []).unwrap();
+        assert_eq!(other.cleanup_trash().await.unwrap(), 1);
+        assert!(db.trash_page(None, None).await.unwrap().is_empty());
+    }
+    #[tokio::test]
+    async fn pin_during_precompute_survives_unstar_upgrade_and_restart() {
+        check_durable_pin(true).await;
+    }
+
+    #[tokio::test]
+    async fn library_roundtrip_during_precompute_preserves_standalone_cover() {
+        check_durable_pin(false).await;
+    }
+
+    async fn check_durable_pin(star: bool) {
+        let t = tempfile::tempdir().unwrap();
+        let db = Database::open(t.path()).unwrap();
+        let id = insert_subscription(&db, subscription(&db).await).await;
+        let image = generate_synthetic_stress_image(db.media_root(), 11).unwrap();
+        let path = db.media_root().join(&image.original_rel_path);
+        let sha = image.sha256.clone();
+        db.attach_media_to_article(id.clone(), 1, image)
+            .await
+            .unwrap();
+        if !star {
+            let c = Connection::open(&db.inner.db_path).unwrap();
+            assert_eq!(
+                c.execute("DELETE FROM article_media WHERE article_id=?", [&id])
+                    .unwrap(),
+                1
+            );
+            assert!(c
+                .prepare("SELECT 1 FROM articles WHERE id=? AND lead_image_hash=?")
+                .unwrap()
+                .exists([&id, &sha])
+                .unwrap());
+        }
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let db2 = db.clone();
+        let id2 = id.clone();
+        let worker = tokio::spawn(async move {
+            db2.upgrade_article_full_text_inner(
+                0,
+                None,
+                id2,
+                1,
+                "完整文章内容".repeat(200),
+                String::new(),
+                None,
+                FullTextMedia::default(),
+                None,
+                Some(PrecomputeBarrierHook {
+                    entered_tx,
+                    release_rx,
+                }),
+            )
+            .await
+            .unwrap()
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let other = Database::open(t.path()).unwrap();
+        let mut first_pin = None;
+        for enabled in [true, false] {
+            let patch = if star {
+                serde_json::json!({"isStarred":enabled})
+            } else {
+                serde_json::json!({"status":if enabled {"library"} else {"inbox"}})
+            };
+            let art = other
+                .update_article(0, id.clone(), serde_json::from_value(patch).unwrap())
+                .await
+                .unwrap();
+            assert!(art.summary.media_pinned_at.is_some() && art.summary.clip_frozen_at.is_none());
+            if enabled {
+                first_pin = art.summary.media_pinned_at;
+            } else {
+                assert_eq!(art.summary.media_pinned_at, first_pin);
+            }
+        }
+        drop(other);
+        release_tx.send(()).unwrap();
+        assert!(worker.await.unwrap().upgraded);
+        assert!(!db.can_read_media(sha.clone()).await.unwrap());
+        drop(db);
+        let db = Database::open(t.path()).unwrap();
+        assert!(path.exists());
+        assert_eq!(
+            db.run_read(move |c| Ok(c
+                .query_row("SELECT sha256 FROM article_media_holds", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap()))
+                .await
+                .unwrap(),
+            sha
+        );
+    }
     fn clip(url: &str) -> ClipPayload {
         serde_json::from_value(serde_json::json!({
             "url":url, "title":"无标题文章", "contentMarkdown":"首段文字\n\n第二段正文"
@@ -5163,21 +5542,25 @@ mod tests {
         assert!(bad.display_excerpt.is_empty());
         let h = db
             .create_highlight(
+                0,
                 serde_json::from_value(serde_json::json!({
                     "articleId":id,"color":"amber","quote":"首段","prefix":"","suffix":"",
-                    "paragraphIndex":0,"startOffset":0,"endOffset":2
+                    "expectedContentRevision":1,"paragraphIndex":0,"startOffset":0,"endOffset":2
                 }))
                 .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(h.article_display_title, "无标题文章");
-        db.update_highlight(UpdateHighlightInput {
-            id: h.id,
-            color: None,
-            note: Some("已保存".into()),
-            tags: None,
-        })
+        db.update_highlight(
+            0,
+            UpdateHighlightInput {
+                id: h.id,
+                color: None,
+                note: Some("已保存".into()),
+                tags: None,
+            },
+        )
         .await
         .unwrap();
         let list = db
@@ -5199,9 +5582,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
         let mut ids = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..3 {
             let mut p = clip("");
-            p.content_markdown = "sharedkeyword".into();
+            p.content_markdown = "sharedkeyword霁".into();
             let id = db
                 .upsert_clip(ClipOrigin::Manual, p)
                 .await
@@ -5210,9 +5593,10 @@ mod tests {
                 .summary
                 .id;
             db.create_highlight(
+                0,
                 serde_json::from_value(serde_json::json!({
-                    "articleId":id,"color":"amber","quote":"sharedkeyword","prefix":"","suffix":"",
-                    "paragraphIndex":0,"startOffset":0,"endOffset":13
+                    "articleId":id,"color":"amber","quote":"sharedkeyword霁","prefix":"","suffix":"",
+                    "expectedContentRevision":1,"paragraphIndex":0,"startOffset":0,"endOffset":14
                 }))
                 .unwrap(),
             )
@@ -5220,6 +5604,10 @@ mod tests {
             .unwrap();
             ids.push(id);
         }
+        let trashed = ids.pop().unwrap();
+        db.delete_article(db.delete_preview(trashed, 0).await.unwrap())
+            .await
+            .unwrap();
         let hidden = ids.pop().unwrap();
         db.run_write(move |conn| {
             conn.execute("UPDATE articles SET is_stress=1 WHERE id=?1", [hidden])
@@ -5234,7 +5622,7 @@ mod tests {
                         |r| r.get(0),
                     )
                     .unwrap();
-                assert_eq!(n, 2);
+                assert_eq!(n, 3);
             }
             Ok(())
         })
@@ -5263,6 +5651,35 @@ mod tests {
             .unwrap();
         assert_eq!((list.total_count, list.items.len()), (1, 1));
         assert_eq!(list.items[0].article_id, ids[0]);
+        for query in [Some("霁".to_string()), None] {
+            let articles = db
+                .list_articles(ArticleListQuery {
+                    status: Some("all".into()),
+                    search: query.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let notes = db
+                .list_highlights(HighlightListQuery {
+                    article_id: None,
+                    color: None,
+                    search: query.clone(),
+                    offset: None,
+                    limit: None,
+                })
+                .await
+                .unwrap();
+            // The ordinary list also contains the welcome article and its annotation.
+            let n = if query.is_some() { 1 } else { 2 };
+            assert_eq!((articles.total_count, notes.total_count), (n, n));
+            assert_eq!(
+                (articles.items.len(), notes.items.len()),
+                (n as usize, n as usize)
+            );
+            assert!(articles.items.iter().any(|a| a.id == ids[0]));
+            assert!(notes.items.iter().any(|h| h.article_id == ids[0]));
+        }
     }
 
     #[tokio::test]
@@ -5277,21 +5694,22 @@ mod tests {
         assert!(db.attach_media_to_article(id, 1, media).await.unwrap());
         let path = db.inner.db_path.clone();
         drop(db);
-        Connection::open(&path)
-            .unwrap()
-            .execute_batch("DROP INDEX idx_media_sha_article; DROP INDEX idx_visible_cover;")
-            .unwrap();
+        let legacy = Connection::open(&path).unwrap();
+        legacy.pragma_update(None, "foreign_keys", false).unwrap();
+        legacy.execute_batch(&format!("PRAGMA legacy_alter_table=ON; DROP TABLE article_media_holds; DROP INDEX idx_media_sha_article; ALTER TABLE articles RENAME TO new_v4; {1} INSERT INTO articles(rowid,{0}) SELECT rowid,{0} FROM new_v4; DROP TABLE new_v4; PRAGMA user_version=3;",schema::COLUMNS,schema::LEGACY)).unwrap();
+        drop(legacy);
         let conn = open_readonly_connection(&path).unwrap();
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
             3
         );
+        let legacy_access = "SELECT EXISTS(SELECT 1 FROM article_media m JOIN articles a ON a.id=m.article_id WHERE a.is_stress=0 AND m.sha256=?1)";
         assert!(conn
-            .query_row(MEDIA_ACCESS_SQL, [&sha], |r| r.get::<_, bool>(0))
+            .query_row(legacy_access, [&sha], |r| r.get::<_, bool>(0))
             .unwrap());
         assert!(!conn
-            .query_row(MEDIA_ACCESS_SQL, ["absent"], |r| r.get::<_, bool>(0))
+            .query_row(legacy_access, ["absent"], |r| r.get::<_, bool>(0))
             .unwrap());
         drop(conn);
         let db = Database::open(dir.path()).unwrap();
@@ -5352,7 +5770,7 @@ mod tests {
             (&retry, MediaJobKind::ManualRetry),
         ] {
             assert_eq!(
-                db.check_media_download_eligibility(id.clone(), 1, url.into(), kind, i64::MAX)
+                db.check_media_download_eligibility(0, id.clone(), 1, url.into(), kind, i64::MAX)
                     .await
                     .unwrap(),
                 MediaDownloadEligibility::Proceed
@@ -5364,7 +5782,7 @@ mod tests {
         winner.original_url = url.into();
         assert_ne!(slow.sha256, winner.sha256);
         assert!(retry
-            .attach_downloaded_media(id.clone(), 1, winner.clone(), MediaJobKind::ManualRetry)
+            .attach_downloaded_media(0, id.clone(), 1, winner.clone(), MediaJobKind::ManualRetry)
             .await
             .unwrap());
         // Even a redundant pending row cannot authorize overwriting a winner.
@@ -5382,7 +5800,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!first
-            .attach_downloaded_media(id.clone(), 1, slow.clone(), MediaJobKind::Manual)
+            .attach_downloaded_media(0, id.clone(), 1, slow.clone(), MediaJobKind::Manual)
             .await
             .unwrap());
         let saved = first.get_article_media(id.clone()).await.unwrap().unwrap();
@@ -5457,8 +5875,8 @@ mod tests {
         assert_ne!(a.sha256, b.sha256);
         let retry = MediaJobKind::ManualRetry;
         let (x, y) = tokio::join!(
-            db.attach_downloaded_media(id.clone(), 1, a.clone(), retry.clone()),
-            second.attach_downloaded_media(id.clone(), 1, b.clone(), retry.clone())
+            db.attach_downloaded_media(0, id.clone(), 1, a.clone(), retry.clone()),
+            second.attach_downloaded_media(0, id.clone(), 1, b.clone(), retry.clone())
         );
         let won = x.unwrap();
         assert_ne!(won, y.unwrap());
@@ -5469,7 +5887,7 @@ mod tests {
             Ok(())
         }).await.unwrap();
         assert!(!db
-            .attach_downloaded_media(id.clone(), 1, loser, retry)
+            .attach_downloaded_media(0, id.clone(), 1, loser, retry)
             .await
             .unwrap());
         assert_eq!(
@@ -5597,9 +6015,10 @@ mod tests {
         assert_eq!(page.items[0].display_title, article.summary.display_title);
         let h = db
             .create_highlight(
+                0,
                 serde_json::from_value(serde_json::json!({
                     "articleId":id,"color":"amber","quote":"首段","prefix":"","suffix":"",
-                    "paragraphIndex":0,"startOffset":0,"endOffset":2
+                    "expectedContentRevision":1,"paragraphIndex":0,"startOffset":0,"endOffset":2
                 }))
                 .unwrap(),
             )
@@ -5620,6 +6039,7 @@ mod tests {
         assert_eq!(list.items[0].article_title.as_deref(), Some("无标题文章"));
         let star = db
             .update_article(
+                0,
                 id.clone(),
                 serde_json::from_value(serde_json::json!({"isStarred":true})).unwrap(),
             )
@@ -5630,6 +6050,7 @@ mod tests {
         assert_eq!(star.content_markdown, article.content_markdown);
         let renamed = db
             .update_article(
+                0,
                 id,
                 serde_json::from_value(serde_json::json!({"title":"新标题"})).unwrap(),
             )
@@ -5760,7 +6181,7 @@ mod tests {
             .summary
             .id;
         let check = |kind, link: &str, now| {
-            db.check_media_download_eligibility(id.clone(), 1, link.to_owned(), kind, now)
+            db.check_media_download_eligibility(0, id.clone(), 1, link.to_owned(), kind, now)
         };
         assert_eq!(
             check(MediaJobKind::Manual, "other", 0).await.unwrap(),
@@ -5772,6 +6193,7 @@ mod tests {
         );
         assert_eq!(
             db.check_media_download_eligibility(
+                0,
                 id.clone(),
                 2,
                 url.into(),
@@ -5788,14 +6210,14 @@ mod tests {
                 .unwrap(),
             Proceed
         );
-        db.record_pending_media_failure(id.clone(), 1, url.into(), "retry".into(), false)
+        db.record_pending_media_failure(0, id.clone(), 1, url.into(), "retry".into(), false)
             .await
             .unwrap();
         assert_eq!(
             check(MediaJobKind::ManualRetry, url, 0).await.unwrap(),
             Skip
         );
-        db.record_pending_media_failure(id.clone(), 1, url.into(), "stop".into(), true)
+        db.record_pending_media_failure(0, id.clone(), 1, url.into(), "stop".into(), true)
             .await
             .unwrap();
         assert_eq!(
@@ -5827,25 +6249,15 @@ mod tests {
     async fn author_filled_between_precompute_and_upgrade_is_searchable() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
-        // Trusted fixture: simulate an existing subscription entry with no author.
-        db.run_write(|conn| {
-            conn.execute("UPDATE articles SET source_type='rss',author=NULL,canonical_url='https://example.com/post',
-                content_markdown='摘要' WHERE id IN (SELECT article_id FROM highlights)", []).unwrap();
-            conn.execute("DELETE FROM highlights", []).unwrap();
-            Ok(())
-        }).await.unwrap();
-        let id = db
-            .check_url_exists("https://example.com/post")
-            .await
-            .unwrap()
-            .unwrap()
-            .0;
+        let item = subscription(&db).await;
+        let id = insert_subscription(&db, item).await;
         let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
         let writer = db.clone();
         let task = tokio::spawn(async move {
             writer
                 .upgrade_article_full_text_inner(
+                    0,
                     None,
                     id,
                     1,
@@ -5873,11 +6285,14 @@ mod tests {
         let dup = db.upsert_clip(ClipOrigin::Browser, p).await.unwrap();
         assert_eq!(dup.article.summary.source_type, "rss");
         release_tx.send(()).unwrap();
-        assert!(task.await.unwrap().unwrap().upgraded);
-        db.run_read(|conn| {
-            let tokens: String = conn
-                .query_row("SELECT author_tokens FROM articles_fts", [], |r| r.get(0))
-                .unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert!(!result.upgraded);
+        assert_eq!(result.reason.as_deref(), Some("ArticleFrozen"));
+        assert_eq!(result.article.summary.content_revision, 1);
+        assert_eq!(result.article.content_markdown, "摘要");
+        let rowid = result.article.summary.rowid;
+        db.run_read(move |conn| {
+            let tokens: String = conn.query_row("SELECT author_tokens FROM articles_fts WHERE rowid=?1 AND articles_fts MATCH 'uniqueauthor'", [rowid], |r| r.get(0)).unwrap();
             assert_eq!(tokens, tokenize_to_index_string("UniqueAuthor"));
             Ok(())
         })
@@ -5934,24 +6349,28 @@ mod tests {
             .contains("暂时无法保存"));
         assert!(db
             .update_article(
+                0,
                 id.clone(),
                 serde_json::from_value(serde_json::json!({"title":"no"})).unwrap()
             )
             .await
             .is_err());
         assert!(db
-            .update_highlight(UpdateHighlightInput {
-                id: hid.clone(),
-                color: None,
-                note: Some("no".into()),
-                tags: None
-            })
+            .update_highlight(
+                0,
+                UpdateHighlightInput {
+                    id: hid.clone(),
+                    color: None,
+                    note: Some("no".into()),
+                    tags: None
+                }
+            )
             .await
             .is_err());
-        assert!(!db.delete_highlight(hid).await.unwrap());
-        assert!(db.delete_article(id.clone()).await.is_err());
+        assert!(!db.delete_highlight(0, hid).await.unwrap());
+        assert!(db.delete_preview(id.clone(), 0).await.is_err());
         assert_eq!(
-            db.check_media_download_eligibility(id, 1, "img".into(), MediaJobKind::Manual, 0)
+            db.check_media_download_eligibility(0, id, 1, "img".into(), MediaJobKind::Manual, 0)
                 .await
                 .unwrap(),
             MediaDownloadEligibility::AbortStaleRevision
@@ -6086,6 +6505,7 @@ mod tests {
         // User edits title -> marks user_edited = 1 & updates FTS (source markdown remains immutable)
         let edited = db
             .update_article(
+                0,
                 res1.article.summary.id.clone(),
                 UpdateArticlePatch {
                     title: Some("修订后的禅意阅读器笔记".into()),
@@ -6414,20 +6834,23 @@ mod tests {
         let article_id = articles.items[0].id.clone();
 
         let created = db
-            .create_highlight(CreateHighlightInput {
-                article_id: article_id.clone(),
-                color: "sage".into(),
-                quote: "可随时删除的测试高亮句子".into(),
-                prefix: "".into(),
-                suffix: "".into(),
-                paragraph_index: 2,
-                end_paragraph_index: Some(2),
-                start_offset: 0,
-                end_offset: 12,
-                note: Some("初始批注关键词ALPHA".into()),
-                tags: None,
-                expected_content_revision: Some(1),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: article_id.clone(),
+                    color: "sage".into(),
+                    quote: "可随时删除的测试高亮句子".into(),
+                    prefix: "".into(),
+                    suffix: "".into(),
+                    paragraph_index: 2,
+                    end_paragraph_index: Some(2),
+                    start_offset: 0,
+                    end_offset: 12,
+                    note: Some("初始批注关键词ALPHA".into()),
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            )
             .await
             .unwrap();
 
@@ -6451,12 +6874,15 @@ mod tests {
 
         // Update color + note and verify FTS reindexes cleanly (new keyword hits, old keyword gone)
         let updated = db
-            .update_highlight(UpdateHighlightInput {
-                id: created.id.clone(),
-                color: Some("sky".into()),
-                note: Some("更新批注关键词BETA".into()),
-                tags: None,
-            })
+            .update_highlight(
+                0,
+                UpdateHighlightInput {
+                    id: created.id.clone(),
+                    color: Some("sky".into()),
+                    note: Some("更新批注关键词BETA".into()),
+                    tags: None,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(updated.color, "sky");
@@ -6480,8 +6906,8 @@ mod tests {
         assert_eq!(fts_new_hits, 1);
 
         // First delete returns true; duplicate delete returns false (idempotent)
-        assert!(db.delete_highlight(created.id.clone()).await.unwrap());
-        assert!(!db.delete_highlight(created.id.clone()).await.unwrap());
+        assert!(db.delete_highlight(0, created.id.clone()).await.unwrap());
+        assert!(!db.delete_highlight(0, created.id.clone()).await.unwrap());
 
         // Directly verify ZERO orphan FTS rows remain for hl_rowid and highlight_id
         let fts_orphan_rowid: i64 = raw_conn
@@ -6607,8 +7033,10 @@ mod tests {
         let db = Database::open(dir.path()).unwrap();
         {
             let check = Connection::open(&db_path).unwrap();
-            let ver: i64 = check.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-            assert_eq!(ver, 3);
+            let ver: i64 = check
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 4);
 
             // v1->v2 heuristic MUST NOT have run!
             let user_edited: i64 = check
@@ -6928,20 +7356,23 @@ mod tests {
 
         // Create highlight on shared RSS article, then unsubscribe BOTH feeds -> article & highlight survive!
         let hl = db
-            .create_highlight(CreateHighlightInput {
-                article_id: shared_article_id.clone(),
-                color: "amber".into(),
-                quote: "共享文章初始正文".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 0,
-                end_paragraph_index: Some(0),
-                start_offset: 0,
-                end_offset: 8,
-                note: Some("退订也要保留".into()),
-                tags: None,
-                expected_content_revision: Some(1),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: shared_article_id.clone(),
+                    color: "amber".into(),
+                    quote: "共享文章初始正文".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 0,
+                    end_paragraph_index: Some(0),
+                    start_offset: 0,
+                    end_offset: 8,
+                    note: Some("退订也要保留".into()),
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            )
             .await
             .unwrap();
 
@@ -7088,6 +7519,7 @@ mod tests {
         );
         let upgrade = |revision, markdown| {
             db.upgrade_full_text_with_candidates(
+                0,
                 None,
                 article_id.clone(),
                 revision,
@@ -7110,6 +7542,7 @@ mod tests {
         let task = tokio::spawn(async move {
             writer
                 .upgrade_article_full_text_inner(
+                    0,
                     None,
                     id,
                     1,
@@ -7164,6 +7597,7 @@ mod tests {
         let queued = tokio::spawn(async move {
             writer
                 .upgrade_full_text_with_candidates(
+                    0,
                     None,
                     id,
                     2,
@@ -7292,7 +7726,7 @@ mod tests {
 
         // Downgrade to shorter content is refused by upgrade_article_full_text
         let downgrade = db
-            .upgrade_article_full_text(article_id.clone(), 1, "更短".into(), String::new(), None)
+            .upgrade_article_full_text(0, article_id.clone(), 1, "更短".into(), String::new(), None)
             .await
             .unwrap();
         assert!(!downgrade.upgraded);
@@ -7301,7 +7735,14 @@ mod tests {
         // and NEVER deletes the shared disk file at runtime!
         let long_body = "这是一篇完整的深度长文正文，用于验证从短摘要升级到完整正文的事务原子性。".repeat(8);
         let upgraded = db
-            .upgrade_article_full_text(article_id.clone(), 1, long_body.clone(), String::new(), None)
+            .upgrade_article_full_text(
+                0,
+                article_id.clone(),
+                1,
+                long_body.clone(),
+                String::new(),
+                None,
+            )
             .await
             .unwrap();
         assert!(upgraded.upgraded);
@@ -7313,39 +7754,45 @@ mod tests {
 
         // Highlight with stale expected_content_revision = 1 MUST be rejected!
         let stale_hl = db
-            .create_highlight(CreateHighlightInput {
-                article_id: article_id.clone(),
-                color: "amber".into(),
-                quote: "完整".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 0,
-                end_paragraph_index: Some(0),
-                start_offset: 0,
-                end_offset: 2,
-                note: None,
-                tags: None,
-                expected_content_revision: Some(1),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: article_id.clone(),
+                    color: "amber".into(),
+                    quote: "完整".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 0,
+                    end_paragraph_index: Some(0),
+                    start_offset: 0,
+                    end_offset: 2,
+                    note: None,
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            )
             .await;
         assert!(stale_hl.is_err());
 
         // Highlight with matching expected_content_revision = 2 succeeds
         let ok_hl = db
-            .create_highlight(CreateHighlightInput {
-                article_id: article_id.clone(),
-                color: "amber".into(),
-                quote: "深度长文".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 0,
-                end_paragraph_index: Some(0),
-                start_offset: 0,
-                end_offset: 4,
-                note: None,
-                tags: None,
-                expected_content_revision: Some(2),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: article_id.clone(),
+                    color: "amber".into(),
+                    quote: "深度长文".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 0,
+                    end_paragraph_index: Some(0),
+                    start_offset: 0,
+                    end_offset: 4,
+                    note: None,
+                    tags: None,
+                    expected_content_revision: Some(2),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(ok_hl.article_id, article_id);
@@ -7353,6 +7800,7 @@ mod tests {
         // Now that article has a highlight, full-text upgrade MUST be refused!
         let blocked_ft = db
             .upgrade_article_full_text(
+                0,
                 article_id.clone(),
                 2,
                 format!("{long_body}{long_body}"),
@@ -7407,8 +7855,13 @@ mod tests {
         assert!(forced_clip.contains("不能覆盖"));
         let original = db.get_article(frozen_clip.article.summary.id.clone()).await.unwrap().unwrap();
         assert_eq!(original.summary.content_revision, 2);
-        assert_eq!(original.content_markdown, frozen_clip.article.content_markdown);
-        db.delete_article(original.summary.id).await.unwrap();
+        assert_eq!(
+            original.content_markdown,
+            frozen_clip.article.content_markdown
+        );
+        let preview = db.delete_preview(original.summary.id, 0).await.unwrap();
+        let deleted = db.delete_article(preview).await.unwrap();
+        db.purge(vec![deleted], false).await.unwrap();
 
         // Startup GC on next Database::open MUST reclaim the orphaned disk file!
         let orig_path = db.media_root().join(&cached.original_rel_path);
@@ -7562,6 +8015,7 @@ mod tests {
         let db_h = db.clone();
         let upgrade_task = tokio::spawn(async move {
             db_u.upgrade_article_full_text_inner(
+                0,
                 None,
                 rss_id,
                 1,
@@ -7592,20 +8046,23 @@ mod tests {
         let hl_started = Instant::now();
         let hl_res = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            db_h.create_highlight(CreateHighlightInput {
-                article_id: other_id,
-                color: "amber".into(),
-                quote: "并发划词高亮测试".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 0,
-                end_paragraph_index: Some(0),
-                start_offset: 0,
-                end_offset: 8,
-                note: None,
-                tags: None,
-                expected_content_revision: Some(1),
-            }),
+            db_h.create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: other_id,
+                    color: "amber".into(),
+                    quote: "并发划词高亮测试".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 0,
+                    end_paragraph_index: Some(0),
+                    start_offset: 0,
+                    end_offset: 8,
+                    note: None,
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            ),
         )
         .await
         .expect("Writer thread MUST NOT be blocked while full-text upgrade precomputes")
@@ -7740,20 +8197,23 @@ mod tests {
         assert!(db.media_root().join(&img1.original_rel_path).exists());
 
         let _hl = db
-            .create_highlight(CreateHighlightInput {
-                article_id: art_id.clone(),
-                color: "amber".into(),
-                quote: "第一版正文".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 0,
-                end_paragraph_index: Some(0),
-                start_offset: 0,
-                end_offset: 5,
-                note: None,
-                tags: None,
-                expected_content_revision: Some(1),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: art_id.clone(),
+                    color: "amber".into(),
+                    quote: "第一版正文".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 0,
+                    end_paragraph_index: Some(0),
+                    start_offset: 0,
+                    end_offset: 5,
+                    note: None,
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            )
             .await
             .unwrap();
 
@@ -7890,6 +8350,7 @@ mod tests {
             .unwrap();
         let blocked_off = db
             .upgrade_article_full_text_auto(
+                0,
                 feed_a.id.clone(),
                 article_id.clone(),
                 1,
@@ -7915,6 +8376,7 @@ mod tests {
             .unwrap();
         let blocked_disabled = db
             .upgrade_article_full_text_auto(
+                0,
                 feed_a.id.clone(),
                 article_id.clone(),
                 1,
@@ -7930,6 +8392,7 @@ mod tests {
         let _ = db.delete_feed(feed_a.id.clone()).await.unwrap();
         let blocked_unsub = db
             .upgrade_article_full_text_auto(
+                0,
                 feed_a.id.clone(),
                 article_id.clone(),
                 1,
@@ -7949,7 +8412,7 @@ mod tests {
 
         // Manual upgrade STILL works on the unsubscribed RSS article!
         let manual_ok = db
-            .upgrade_article_full_text(article_id.clone(), 1, full_body, String::new(), None)
+            .upgrade_article_full_text(0, article_id.clone(), 1, full_body, String::new(), None)
             .await
             .unwrap();
         assert!(manual_ok.upgraded);
@@ -8080,20 +8543,23 @@ mod tests {
         assert_eq!(pending_again[0].original_url, old_rss_img);
 
         let _hl = db
-            .create_highlight(CreateHighlightInput {
-                article_id: article_id.clone(),
-                color: "amber".into(),
-                quote: "RSS 摘要正文".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 0,
-                end_paragraph_index: Some(0),
-                start_offset: 0,
-                end_offset: 8,
-                note: None,
-                tags: None,
-                expected_content_revision: Some(1),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: article_id.clone(),
+                    color: "amber".into(),
+                    quote: "RSS 摘要正文".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 0,
+                    end_paragraph_index: Some(0),
+                    start_offset: 0,
+                    end_offset: 8,
+                    note: None,
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            )
             .await
             .unwrap();
 
@@ -8203,20 +8669,23 @@ mod tests {
 
         // 1. Create [0:4, 0:10)
         let first = db
-            .create_highlight(CreateHighlightInput {
-                article_id: art_id.clone(),
-                color: "amber".into(),
-                quote: "测试正文用于".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 0,
-                end_paragraph_index: Some(0),
-                start_offset: 4,
-                end_offset: 10,
-                note: None,
-                tags: None,
-                expected_content_revision: Some(1),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: art_id.clone(),
+                    color: "amber".into(),
+                    quote: "测试正文用于".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 0,
+                    end_paragraph_index: Some(0),
+                    start_offset: 4,
+                    end_offset: 10,
+                    note: None,
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(first.start_offset, 4);
@@ -8230,20 +8699,23 @@ mod tests {
             (0, 8, 1, 5),
         ] {
             let err = db
-                .create_highlight(CreateHighlightInput {
-                    article_id: art_id.clone(),
-                    color: "sky".into(),
-                    quote: "重叠片段".into(),
-                    prefix: String::new(),
-                    suffix: String::new(),
-                    paragraph_index: sp,
-                    end_paragraph_index: Some(ep),
-                    start_offset: so,
-                    end_offset: eo,
-                    note: None,
-                    tags: None,
-                    expected_content_revision: Some(1),
-                })
+                .create_highlight(
+                    0,
+                    CreateHighlightInput {
+                        article_id: art_id.clone(),
+                        color: "sky".into(),
+                        quote: "重叠片段".into(),
+                        prefix: String::new(),
+                        suffix: String::new(),
+                        paragraph_index: sp,
+                        end_paragraph_index: Some(ep),
+                        start_offset: so,
+                        end_offset: eo,
+                        note: None,
+                        tags: None,
+                        expected_content_revision: Some(1),
+                    },
+                )
                 .await
                 .expect_err(&format!("Expected overlap ({sp}:{so}..{ep}:{eo}) to fail"));
             assert!(err.contains("重叠"), "Unexpected error: {err}");
@@ -8251,56 +8723,65 @@ mod tests {
 
         // 3. Inverted or negative end_paragraph_index MUST be rejected (P2-7)
         let bad_end = db
-            .create_highlight(CreateHighlightInput {
-                article_id: art_id.clone(),
-                color: "amber".into(),
-                quote: "倒序段落".into(),
-                prefix: String::new(),
-                suffix: String::new(),
-                paragraph_index: 2,
-                end_paragraph_index: Some(-1),
-                start_offset: 1,
-                end_offset: 3,
-                note: None,
-                tags: None,
-                expected_content_revision: Some(1),
-            })
+            .create_highlight(
+                0,
+                CreateHighlightInput {
+                    article_id: art_id.clone(),
+                    color: "amber".into(),
+                    quote: "倒序段落".into(),
+                    prefix: String::new(),
+                    suffix: String::new(),
+                    paragraph_index: 2,
+                    end_paragraph_index: Some(-1),
+                    start_offset: 1,
+                    end_offset: 3,
+                    note: None,
+                    tags: None,
+                    expected_content_revision: Some(1),
+                },
+            )
             .await
             .expect_err("Inverted/negative end_paragraph_index must be rejected");
         assert!(bad_end.contains("无效"), "Unexpected error: {bad_end}");
 
         // 4. Adjacent non-overlapping intervals [0:0, 0:4) and [0:10, 0:16) MUST succeed
-        db.create_highlight(CreateHighlightInput {
-            article_id: art_id.clone(),
-            color: "sage".into(),
-            quote: "第一段测".into(),
-            prefix: String::new(),
-            suffix: String::new(),
-            paragraph_index: 0,
-            end_paragraph_index: Some(0),
-            start_offset: 0,
-            end_offset: 4,
-            note: None,
-            tags: None,
-            expected_content_revision: Some(1),
-        })
+        db.create_highlight(
+            0,
+            CreateHighlightInput {
+                article_id: art_id.clone(),
+                color: "sage".into(),
+                quote: "第一段测".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+                paragraph_index: 0,
+                end_paragraph_index: Some(0),
+                start_offset: 0,
+                end_offset: 4,
+                note: None,
+                tags: None,
+                expected_content_revision: Some(1),
+            },
+        )
         .await
         .unwrap();
 
-        db.create_highlight(CreateHighlightInput {
-            article_id: art_id,
-            color: "rose".into(),
-            quote: "验证非重叠高".into(),
-            prefix: String::new(),
-            suffix: String::new(),
-            paragraph_index: 0,
-            end_paragraph_index: Some(0),
-            start_offset: 10,
-            end_offset: 16,
-            note: None,
-            tags: None,
-            expected_content_revision: Some(1),
-        })
+        db.create_highlight(
+            0,
+            CreateHighlightInput {
+                article_id: art_id,
+                color: "rose".into(),
+                quote: "验证非重叠高".into(),
+                prefix: String::new(),
+                suffix: String::new(),
+                paragraph_index: 0,
+                end_paragraph_index: Some(0),
+                start_offset: 10,
+                end_offset: 16,
+                note: None,
+                tags: None,
+                expected_content_revision: Some(1),
+            },
+        )
         .await
         .unwrap();
     }

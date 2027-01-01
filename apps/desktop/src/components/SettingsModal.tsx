@@ -1,3 +1,4 @@
+import { ArtifactAction } from "./ArtifactAction";
 import { Check, Copy, Eraser, X } from "lucide-react";
 import { useState } from "react";
 import type { IngestServerStatus } from "@kuu/shared";
@@ -68,6 +69,11 @@ export function SettingsModal({
           <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 6 }}>
             请把密钥粘贴到浏览器扩展的连接设置中，不要分享给他人。
           </div>
+        </section>
+        <section>
+          <h4>迁移数据</h4>
+          <p>导出文章、批注、订阅源和珍藏图片，便于换机或存档。</p>
+          <ArtifactAction />
         </section>
       </div>
     </div>

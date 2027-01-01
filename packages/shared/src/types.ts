@@ -1,4 +1,4 @@
-export type ArticleStatus = "inbox" | "library" | "archive" | "trash";
+export type ArticleStatus = "inbox" | "library" | "archive";
 
 export type ArticleSourceType = "clip" | "rss" | "manual";
 
@@ -33,6 +33,9 @@ export interface ClipPayload {
 }
 
 export interface ArticleSummary {
+  readonly trashGeneration: string;
+  clipFrozenAt?: number | null;
+  mediaPinnedAt?: number | null;
   readonly displayTitle: string;
   readonly displayExcerpt: string;
   contentRevision: number;
@@ -78,6 +81,7 @@ export interface MediaAssetRef {
 }
 
 export interface HighlightItem {
+  readonly trashGeneration: string;
   id: string;
   articleId: string;
   articleTitle?: string;
@@ -109,7 +113,7 @@ export interface CreateHighlightInput {
   endOffset: number;
   note?: string;
   tags?: string[];
-  expectedContentRevision?: number;
+  expectedContentRevision: number;
 }
 
 export interface UpdateHighlightInput {
@@ -230,6 +234,8 @@ export interface WriteBurstResult {
 }
 
 export const KUU_EVENTS = {
+  TRASH_CHANGED: "kuu://trash-changed",
+  ARTICLE_METADATA_UPDATED: "kuu://article-metadata-updated",
   ARTICLE_CLIPPED: "kuu://article-clipped",
   ARTICLE_MEDIA_READY: "kuu://article-media-ready",
   ARTICLE_CONTENT_UPDATED: "kuu://article-content-updated",
@@ -239,10 +245,14 @@ export const KUU_EVENTS = {
 } as const;
 
 export interface ArticleEventPayload {
+  clipFrozenAt?: number | null;
+  mediaPinnedAt?: number | null;
+  readonly trashGeneration: string;
   articleId: string;
 }
 
 export interface ArticleContentUpdatedPayload {
+  readonly trashGeneration: string;
   articleId: string;
   contentRevision: number;
 }
@@ -262,6 +272,7 @@ export interface FeedRefreshedPayload {
 }
 
 export interface ArticleMediaResponse {
+  readonly trashGeneration: string;
   articleId: string;
   contentRevision: number;
   leadImageHash: string | null;
@@ -333,7 +344,33 @@ export interface FullTextFetchResult {
   mediaQueuedCount: number;
 }
 
+export interface TrashItem {
+  id: string;
+  title: string;
+  site: string | null;
+  trashedAt: number | null;
+  trashGeneration: string;
+  highlights: number;
+  notes: number;
+  subscribed: boolean;
+  confirmation: string;
+}
+export type Metadata = Pick<
+  ArticleSummary,
+  | "trashGeneration"
+  | "contentRevision"
+  | "clipFrozenAt"
+  | "mediaPinnedAt"
+  | "author"
+  | "siteName"
+  | "publishedAt"
+  | "tags"
+>;
+export type Artifact = { artifactId: string; name: string };
 export interface PlatformAdapter {
+  createBackup(): Promise<Artifact>;
+  exportMarkdown(article: ArticleDetail): Promise<Artifact>;
+  revealArtifact(artifactId: string): Promise<void>;
   readonly mode: "tauri" | "web-mock";
   listArticles(query: ArticleListQuery): Promise<ArticleListPage>;
   getArticle(id: string): Promise<ArticleDetail | null>;
@@ -349,13 +386,25 @@ export interface PlatformAdapter {
       isStarred?: boolean;
       tags?: string[];
       scrollProgress?: number;
-    }
+    },
+    expectedTrashGeneration: string
   ): Promise<ArticleDetail>;
-  deleteArticle(id: string): Promise<void>;
+  getMetadata(id: string): Promise<Metadata | null>;
+  deletePreview(id: string, expectedTrashGeneration: string): Promise<TrashItem>;
+  deleteArticle(item: TrashItem): Promise<TrashItem>;
+  restoreArticle(id: string, expectedTrashGeneration: string): Promise<void>;
+  listTrash(cursor: [number, string] | null): Promise<TrashItem[]>;
+  purgeTrash(items: TrashItem[]): Promise<number>;
   listHighlights(query: HighlightListQuery): Promise<HighlightListPage>;
-  createHighlight(input: CreateHighlightInput): Promise<HighlightItem>;
-  updateHighlight(input: UpdateHighlightInput): Promise<HighlightItem>;
-  deleteHighlight(id: string): Promise<boolean>;
+  createHighlight(
+    input: CreateHighlightInput,
+    expectedTrashGeneration: string
+  ): Promise<HighlightItem>;
+  updateHighlight(
+    input: UpdateHighlightInput,
+    expectedTrashGeneration: string
+  ): Promise<HighlightItem>;
+  deleteHighlight(id: string, expectedTrashGeneration: string): Promise<boolean>;
   listFeeds(): Promise<FeedItem[]>;
   getRssStats(): Promise<RssStats>;
   addFeed(input: AddFeedInput): Promise<AddFeedResponse>;
@@ -365,11 +414,13 @@ export interface PlatformAdapter {
   refreshAllFeeds(): Promise<FeedRefreshResult[]>;
   fetchArticleFullText(
     id: string,
-    expectedContentRevision: number
+    expectedContentRevision: number,
+    expectedTrashGeneration: string
   ): Promise<FullTextFetchResult>;
   fetchArticleFullTextAuto(
     id: string,
-    expectedContentRevision: number
+    expectedContentRevision: number,
+    expectedTrashGeneration: string
   ): Promise<FullTextFetchResult>;
   importOpml(xmlContent: string): Promise<OpmlImportResult>;
   exportOpml(): Promise<string>;

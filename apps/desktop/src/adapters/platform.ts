@@ -1,3 +1,4 @@
+import { trimNote } from "../lib/articleDisplay";
 import { isInternalSource, publicSource } from "../lib/articleDisplay";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -6,6 +7,9 @@ import {
   estimateReadingStats,
   type AddFeedInput,
   type AddFeedResponse,
+  type Artifact,
+  type TrashItem,
+  type Metadata,
   type ArticleCursor,
   type ArticleDetail,
   type ArticleListPage,
@@ -69,33 +73,70 @@ class TauriPlatformAdapter implements PlatformAdapter {
     id: string,
     patch: {
       title?: string;
-      status?: "inbox" | "library" | "archive" | "trash";
+      status?: "inbox" | "library" | "archive";
       isStarred?: boolean;
       tags?: string[];
       scrollProgress?: number;
-    }
+    },
+    expectedTrashGeneration: string
   ): Promise<ArticleDetail> {
-    return invoke<ArticleDetail>("update_article", { id, patch });
+    return invoke<ArticleDetail>("update_article", { id, patch, expectedTrashGeneration });
   }
 
-  deleteArticle(id: string): Promise<void> {
-    return invoke<void>("delete_article", { id });
+  getMetadata(id: string) {
+    return invoke<Metadata | null>("get_article_metadata", { id });
+  }
+  createBackup() {
+    return invoke<Artifact>("create_local_backup");
+  }
+  exportMarkdown(article: ArticleDetail) {
+    return invoke<Artifact>("export_article_markdown", {
+      id: article.id,
+      expectedTrashGeneration: article.trashGeneration,
+      contentRevision: article.contentRevision,
+    });
+  }
+  revealArtifact(artifactId: string) {
+    return invoke<void>("reveal_export_artifact", { artifactId });
+  }
+  deletePreview(id: string, expectedTrashGeneration: string) {
+    return invoke<TrashItem>("delete_preview", { id, expectedTrashGeneration });
+  }
+  deleteArticle(item: TrashItem) {
+    return invoke<TrashItem>("delete_article", { item });
+  }
+  restoreArticle(id: string, expectedTrashGeneration: string) {
+    return invoke<void>("restore_article", { id, expectedTrashGeneration });
+  }
+  listTrash(cursor: [number, string] | null) {
+    return invoke<TrashItem[]>("list_trashed_articles", { cursor });
+  }
+  purgeTrash(items: TrashItem[]) {
+    return items.length === 1
+      ? invoke<number>("purge_article", { item: items[0] })
+      : invoke<number>("empty_trash", { items });
   }
 
   listHighlights(query: HighlightListQuery): Promise<HighlightListPage> {
     return invoke<HighlightListPage>("list_highlights", { query });
   }
 
-  createHighlight(input: CreateHighlightInput): Promise<HighlightItem> {
-    return invoke<HighlightItem>("create_highlight", { input });
+  createHighlight(
+    input: CreateHighlightInput,
+    expectedTrashGeneration: string
+  ): Promise<HighlightItem> {
+    return invoke<HighlightItem>("create_highlight", { input, expectedTrashGeneration });
   }
 
-  updateHighlight(input: UpdateHighlightInput): Promise<HighlightItem> {
-    return invoke<HighlightItem>("update_highlight", { input });
+  updateHighlight(
+    input: UpdateHighlightInput,
+    expectedTrashGeneration: string
+  ): Promise<HighlightItem> {
+    return invoke<HighlightItem>("update_highlight", { input, expectedTrashGeneration });
   }
 
-  deleteHighlight(id: string): Promise<boolean> {
-    return invoke<boolean>("delete_highlight", { id });
+  deleteHighlight(id: string, expectedTrashGeneration: string): Promise<boolean> {
+    return invoke<boolean>("delete_highlight", { id, expectedTrashGeneration });
   }
 
   listFeeds(): Promise<FeedItem[]> {
@@ -128,21 +169,25 @@ class TauriPlatformAdapter implements PlatformAdapter {
 
   fetchArticleFullText(
     id: string,
-    expectedContentRevision: number
+    expectedContentRevision: number,
+    expectedTrashGeneration: string
   ): Promise<FullTextFetchResult> {
     return invoke<FullTextFetchResult>("fetch_article_full_text", {
       id,
       expectedContentRevision,
+      expectedTrashGeneration,
     });
   }
 
   fetchArticleFullTextAuto(
     id: string,
-    expectedContentRevision: number
+    expectedContentRevision: number,
+    expectedTrashGeneration: string
   ): Promise<FullTextFetchResult> {
     return invoke<FullTextFetchResult>("fetch_article_full_text_auto", {
       id,
       expectedContentRevision,
+      expectedTrashGeneration,
     });
   }
 
@@ -461,9 +506,12 @@ export interface WebMockPlatformOptions {
 
 class WebMockPlatformAdapter implements PlatformAdapter {
   readonly mode = "web-mock" as const;
+  private trash = new Map<string, number>();
   private articles: (ArticleDetail & { isStress?: boolean })[] = [];
   private highlights: HighlightItem[] = [];
   private feeds: FeedItem[] = [];
+  // The simulated feed keeps its original XML item independently of local copies.
+  private feedSamples = new Map<string, ArticleDetail>();
   private feedEntries = new Map<string, Set<string>>();
   private userEditedArticleIds = new Set<string>();
   private feedSeq = 1;
@@ -510,6 +558,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
       contentMarkdown: md,
       contentHtml: "",
       contentRevision: 1,
+      trashGeneration: "0",
       mediaMap: {},
       obsidianArticlePath: null,
       obsidianNotesPath: null,
@@ -518,6 +567,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
     this.highlights.push({
       id: "hl-mock-1",
       articleId: id,
+      trashGeneration: "0",
       articleDisplayTitle: "欢迎来到 Kuu · 本地优先的静心阅读空间",
       articleTitle: "欢迎来到 Kuu · 本地优先的静心阅读空间",
       articleUrl: "https://kuu.local/welcome",
@@ -537,7 +587,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
   }
 
   private visibleArticle(id: string) {
-    return this.articles.find((a) => !a.isStress && a.id === id);
+    return this.articles.find((a) => !a.isStress && !this.trash.has(a.id) && a.id === id);
   }
 
   private countFeedArticles(feedId: string): number {
@@ -545,7 +595,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
     if (!ids) return 0;
     let count = 0;
     for (const art of this.articles) {
-      if (!art.isStress && ids.has(art.id)) count += 1;
+      if (!art.isStress && !this.trash.has(art.id) && ids.has(art.id)) count += 1;
     }
     return count;
   }
@@ -567,7 +617,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
 
     const filtered = this.articles
       .filter((a) => {
-        if (a.isStress) {
+        if (a.isStress || this.trash.has(a.id)) {
           return false;
         }
         if (status === "starred") {
@@ -648,15 +698,16 @@ class WebMockPlatformAdapter implements PlatformAdapter {
   }
 
   async getArticle(id: string): Promise<ArticleDetail | null> {
-    const found = this.articles.find((a) => !a.isStress && a.id === id);
+    const found = this.articles.find((a) => !a.isStress && !this.trash.has(a.id) && a.id === id);
     return found ? { ...found, mediaMap: { ...found.mediaMap } } : null;
   }
 
   async getArticleMedia(id: string): Promise<ArticleMediaResponse | null> {
-    const found = this.articles.find((a) => !a.isStress && a.id === id);
+    const found = this.articles.find((a) => !a.isStress && !this.trash.has(a.id) && a.id === id);
     if (!found) return null;
     return {
       articleId: found.id,
+      trashGeneration: found.trashGeneration,
       contentRevision: found.contentRevision,
       leadImageHash: found.leadImageHash,
       mediaMap: { ...found.mediaMap },
@@ -666,18 +717,29 @@ class WebMockPlatformAdapter implements PlatformAdapter {
   async createClip(
     payload: ClipPayload
   ): Promise<{ article: ArticleDetail; deduplicated: boolean; preservedUserEdits?: boolean }> {
-    if (payload.sourceType != null && payload.sourceType !== "manual") throw new Error("此入口不支持指定的剪存来源");
-    if ("forceOverwrite" in payload && payload.forceOverwrite) throw new Error("已保存的原文不能覆盖");
+    if (
+      payload.status != null &&
+      !(["inbox", "library", "archive"] as string[]).includes(payload.status)
+    )
+      throw new Error("无效的文章状态");
+    if (payload.sourceType != null && payload.sourceType !== "manual")
+      throw new Error("此入口不支持指定的剪存来源");
+    if ("forceOverwrite" in payload && payload.forceOverwrite)
+      throw new Error("已保存的原文不能覆盖");
     const raw = payload.url.trim();
     if (raw && (!/^https?:\/\//i.test(raw) || !publicSource(raw))) {
       throw new Error("请填写有效的 HTTP 或 HTTPS 网址，或留空");
     }
     const canonicalUrl = raw ? canonicalizeUrl(raw) : "kuu-local:manual/" + crypto.randomUUID();
-    const existing = this.articles.find((a) => a.canonicalUrl === canonicalUrl);
+    const existing = this.articles.find(
+      (a) => !this.trash.has(a.id) && a.canonicalUrl === canonicalUrl
+    );
     const now = Date.now();
     const stats = estimateReadingStats(payload.contentMarkdown);
     if (existing) {
       if (existing.isStress) throw new Error("这个网址暂时无法保存，请换一个网址");
+      existing.clipFrozenAt ??= now;
+      existing.mediaPinnedAt ??= now;
       existing.author ??= payload.author ?? null;
       existing.siteName ??= payload.siteName ?? null;
       existing.publishedAt ??= payload.publishedAt ?? null;
@@ -688,6 +750,8 @@ class WebMockPlatformAdapter implements PlatformAdapter {
       collapse(visibleText(payload.contentMarkdown), 220);
     const fields = projection(payload.title, excerpt, payload.contentMarkdown);
     const created: ArticleDetail = {
+      clipFrozenAt: now,
+      mediaPinnedAt: now,
       id: `mock-${now}-${Math.random().toString(36).slice(2, 6)}`,
       canonicalUrl,
       originalUrl: raw,
@@ -711,6 +775,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
       contentMarkdown: payload.contentMarkdown,
       contentHtml: payload.contentHtml ?? "",
       contentRevision: 1,
+      trashGeneration: "0",
       mediaMap: {},
       obsidianArticlePath: null,
       obsidianNotesPath: null,
@@ -724,14 +789,29 @@ class WebMockPlatformAdapter implements PlatformAdapter {
     id: string,
     patch: {
       title?: string;
-      status?: "inbox" | "library" | "archive" | "trash";
+      status?: "inbox" | "library" | "archive";
       isStarred?: boolean;
       tags?: string[];
       scrollProgress?: number;
-    }
+    },
+    expectedTrashGeneration: string
   ): Promise<ArticleDetail> {
-    const art = this.articles.find((a) => !a.isStress && a.id === id);
+    const art = this.articles.find((a) => !a.isStress && !this.trash.has(a.id) && a.id === id);
     if (!art) throw new Error("Article not found");
+    this.check(art, expectedTrashGeneration);
+    if (
+      patch.status != null &&
+      !(["inbox", "library", "archive"] as string[]).includes(patch.status)
+    )
+      throw new Error("无效的文章状态");
+    if (
+      patch.status === "archive" ||
+      patch.status === "library" ||
+      patch.isStarred ||
+      patch.tags ||
+      patch.title
+    )
+      art.mediaPinnedAt ??= Date.now();
     const trimmedTitle = patch.title !== undefined ? patch.title.trim() : undefined;
     const titleChanged = Boolean(trimmedTitle && trimmedTitle !== art.title);
     if (trimmedTitle) {
@@ -749,14 +829,86 @@ class WebMockPlatformAdapter implements PlatformAdapter {
     return { ...art, mediaMap: { ...art.mediaMap } };
   }
 
-  async deleteArticle(id: string): Promise<void> {
-    if (!this.visibleArticle(id)) throw new Error("找不到这篇文章");
-    this.articles = this.articles.filter((a) => a.id !== id);
-    this.highlights = this.highlights.filter((h) => h.articleId !== id);
-    this.userEditedArticleIds.delete(id);
-    for (const set of this.feedEntries.values()) {
-      set.delete(id);
+  private check(art: ArticleDetail | undefined, g: string) {
+    if (!art || typeof g !== "string" || art.trashGeneration !== g)
+      throw new Error("StaleGeneration");
+  }
+  async getMetadata(id: string) {
+    return this.visibleArticle(id) ?? null;
+  }
+  private preview(a: ArticleDetail): TrashItem {
+    const hs = this.highlights.filter((h) => h.articleId === a.id);
+    return {
+      id: a.id,
+      title: a.displayTitle,
+      site: a.siteName,
+      trashedAt: this.trash.get(a.id) ?? null,
+      trashGeneration: a.trashGeneration,
+      highlights: hs.length,
+      notes: hs.filter((h) => trimNote(h.note)).length,
+      subscribed: this.isInAnySubscribedFeed(a.id),
+      confirmation: JSON.stringify([a.contentRevision, hs.map((h) => [h.id, h.updatedAt, h.note])]),
+    };
+  }
+  async createBackup(): Promise<Artifact> {
+    throw new Error("预览环境无法写入文件");
+  }
+  async exportMarkdown(article: ArticleDetail): Promise<Artifact> {
+    this.check(this.visibleArticle(article.id), article.trashGeneration);
+    throw new Error("预览环境无法写入文件");
+  }
+  async revealArtifact(): Promise<void> {
+    throw new Error("预览环境无法定位文件");
+  }
+  async deletePreview(id: string, g: string) {
+    const a = this.visibleArticle(id);
+    this.check(a, g);
+    return this.preview(a!);
+  }
+  async deleteArticle(item: TrashItem) {
+    const a = this.articles.find((a) => a.id === item.id && !a.isStress);
+    if (!a) throw new Error("ArticleUnavailable");
+    if (this.trash.has(a.id) && BigInt(a.trashGeneration) === BigInt(item.trashGeneration) + 1n)
+      return this.preview(a);
+    if (this.trash.has(a.id) || JSON.stringify(item) !== JSON.stringify(this.preview(a)))
+      throw new Error("TrashChanged");
+    this.trash.set(a.id, Date.now());
+    Object.assign(a, { trashGeneration: String(BigInt(a.trashGeneration) + 1n) });
+    this.highlights = this.highlights.map((h) =>
+      h.articleId === a.id ? { ...h, trashGeneration: a.trashGeneration } : h
+    );
+    return this.preview(a);
+  }
+  async restoreArticle(id: string, g: string) {
+    const a = this.articles.find((a) => a.id === id && !a.isStress && this.trash.has(id));
+    this.check(a, g);
+    if (this.articles.some((x) => x.canonicalUrl === a!.canonicalUrl && !this.trash.has(x.id)))
+      throw new Error("RestoreConflict");
+    this.trash.delete(id);
+  }
+  async listTrash(cursor: [number, string] | null) {
+    return this.articles
+      .filter((a) => !a.isStress && this.trash.has(a.id))
+      .map((a) => this.preview(a))
+      .filter(
+        (a) =>
+          !cursor || a.trashedAt! < cursor[0] || (a.trashedAt === cursor[0] && a.id < cursor[1])
+      )
+      .sort((a, b) => b.trashedAt! - a.trashedAt! || (a.id < b.id ? 1 : -1))
+      .slice(0, 50);
+  }
+  async purgeTrash(items: TrashItem[]) {
+    let n = 0;
+    for (const item of items) {
+      const a = this.articles.find((a) => !a.isStress && a.id === item.id && this.trash.has(a.id));
+      if (!a || JSON.stringify(item) !== JSON.stringify(this.preview(a))) continue;
+      this.trash.delete(a.id);
+      this.articles = this.articles.filter((x) => x !== a);
+      this.highlights = this.highlights.filter((h) => h.articleId !== a.id);
+      for (const set of this.feedEntries.values()) set.delete(a.id);
+      n++;
     }
+    return n;
   }
 
   async listHighlights(query: HighlightListQuery): Promise<HighlightListPage> {
@@ -783,20 +935,23 @@ class WebMockPlatformAdapter implements PlatformAdapter {
     };
   }
 
-  async createHighlight(input: CreateHighlightInput): Promise<HighlightItem> {
+  async createHighlight(
+    input: CreateHighlightInput,
+    expectedTrashGeneration: string
+  ): Promise<HighlightItem> {
     const now = Date.now();
-    const art = this.articles.find((a) => !a.isStress && a.id === input.articleId);
+    const art = this.articles.find(
+      (a) => !a.isStress && !this.trash.has(a.id) && a.id === input.articleId
+    );
     if (!art) {
       throw new Error(`Article not found: ${input.articleId}`);
     }
+    this.check(art, expectedTrashGeneration);
     const quote = input.quote.trim();
     if (!quote) {
       throw new Error("Highlight quote must not be empty");
     }
-    if (
-      input.expectedContentRevision !== undefined &&
-      input.expectedContentRevision !== art.contentRevision
-    ) {
+    if (input.expectedContentRevision !== art.contentRevision) {
       throw new Error("文章正文已更新，请重新划词后创建高亮");
     }
     const rawEndParagraph =
@@ -832,6 +987,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
       id: `hl-${now}-${Math.random().toString(36).slice(2, 6)}`,
       articleId: input.articleId,
       articleTitle: art.title,
+      trashGeneration: art.trashGeneration,
       articleDisplayTitle: art.displayTitle,
       articleUrl: art.originalUrl,
       color: input.color,
@@ -842,26 +998,34 @@ class WebMockPlatformAdapter implements PlatformAdapter {
       endParagraphIndex,
       startOffset: input.startOffset,
       endOffset: input.endOffset,
-      note: (input.note ?? "").trim(),
+      note: trimNote((input.note ?? "")),
       tags: input.tags ?? [],
       createdAt: now,
       updatedAt: now,
     };
+    art.mediaPinnedAt ??= Date.now();
     this.highlights.push(item);
     return item;
   }
 
-  async updateHighlight(input: UpdateHighlightInput): Promise<HighlightItem> {
+  async updateHighlight(
+    input: UpdateHighlightInput,
+    expectedTrashGeneration: string
+  ): Promise<HighlightItem> {
     const h = this.highlights.find((x) => x.id === input.id && this.visibleArticle(x.articleId));
-    if (!h) throw new Error("Highlight not found");
+    if (!h) throw new Error("NotFound");
+    this.check(this.visibleArticle(h.articleId), expectedTrashGeneration);
     if (input.color !== undefined) h.color = input.color;
-    if (input.note !== undefined) h.note = input.note;
+    if (input.note !== undefined) h.note = trimNote(input.note);
     if (input.tags !== undefined) h.tags = input.tags;
     h.updatedAt = Date.now();
     return { ...h };
   }
 
-  async deleteHighlight(id: string): Promise<boolean> {
+  async deleteHighlight(id: string, expectedTrashGeneration: string): Promise<boolean> {
+    const h = this.highlights.find((x) => x.id === id);
+    if (!h) return false;
+    this.check(this.visibleArticle(h.articleId), expectedTrashGeneration);
     const before = this.highlights.length;
     this.highlights = this.highlights.filter((x) => x.id !== id || !this.visibleArticle(x.articleId));
     return this.highlights.length < before;
@@ -879,7 +1043,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
     let totalRssArticles = 0;
 
     for (const art of this.articles) {
-      if (art.isStress) {
+      if (art.isStress || this.trash.has(art.id)) {
         continue;
       }
       if (art.sourceType === "rss") {
@@ -964,11 +1128,13 @@ class WebMockPlatformAdapter implements PlatformAdapter {
       contentMarkdown: sampleMd,
       contentHtml: "",
       contentRevision: 1,
+      trashGeneration: "0",
       mediaMap: {},
       obsidianArticlePath: null,
       obsidianNotesPath: null,
       obsidianSyncedAt: null,
     });
+    this.feedSamples.set(id, { ...this.articles[0] });
     this.feedEntries.set(id, new Set([sampleArticleId]));
 
     return {
@@ -1004,6 +1170,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
   async deleteFeed(id: string): Promise<void> {
     this.feeds = this.feeds.filter((f) => f.id !== id);
     this.feedEntries.delete(id);
+    this.feedSamples.delete(id);
     // Intentionally preserves all articles and highlights!
   }
 
@@ -1016,13 +1183,30 @@ class WebMockPlatformAdapter implements PlatformAdapter {
     feed.lastError = null;
     feed.consecutiveErrors = 0;
     feed.updatedAt = now;
+    const sample = this.feedSamples.get(id);
+    const links = this.feedEntries.get(id);
+    let addedCount = 0,
+      linkedCount = 0;
+    if (sample && links && links.size === 0) {
+      const same = this.articles.filter((a) => a.canonicalUrl === sample.canonicalUrl);
+      const active = same.find((a) => !a.isStress && !this.trash.has(a.id));
+      if (active) {
+        links.add(active.id);
+        linkedCount = 1;
+      } else if (!same.length) {
+        const next = { ...sample, id: crypto.randomUUID(), clippedAt: now, updatedAt: now };
+        this.articles.unshift(next);
+        links.add(next.id);
+        addedCount = 1;
+      }
+    }
     return {
       feedId: feed.id,
       feedTitle: feed.title,
-      addedCount: 0,
-      linkedCount: 0,
+      addedCount,
+      linkedCount,
       skippedCount: 0,
-      notModified: true,
+      notModified: !addedCount && !linkedCount,
       mediaQueuedCount: 0,
       error: null,
     };
@@ -1039,10 +1223,13 @@ class WebMockPlatformAdapter implements PlatformAdapter {
 
   async fetchArticleFullText(
     id: string,
-    expectedContentRevision: number
+    expectedContentRevision: number,
+    expectedTrashGeneration: string
   ): Promise<FullTextFetchResult> {
-    const art = this.articles.find((a) => !a.isStress && a.id === id);
+    const art = this.articles.find((a) => !a.isStress && !this.trash.has(a.id) && a.id === id);
     if (!art) throw new Error("未找到文章");
+    this.check(art, expectedTrashGeneration);
+    if (art.clipFrozenAt && art.sourceType === "rss") throw new Error("ArticleFrozen");
     if (art.sourceType !== "rss") {
       return {
         article: { ...art, mediaMap: { ...art.mediaMap } },
@@ -1241,10 +1428,13 @@ class WebMockPlatformAdapter implements PlatformAdapter {
 
   async fetchArticleFullTextAuto(
     id: string,
-    expectedContentRevision: number
+    expectedContentRevision: number,
+    expectedTrashGeneration: string
   ): Promise<FullTextFetchResult> {
-    const art = this.articles.find((a) => !a.isStress && a.id === id);
+    const art = this.articles.find((a) => !a.isStress && !this.trash.has(a.id) && a.id === id);
     if (!art) throw new Error(`Article not found: ${id}`);
+    this.check(art, expectedTrashGeneration);
+    if (art.clipFrozenAt && art.sourceType === "rss") throw new Error("ArticleFrozen");
     const eligible = this.feeds.some(
       (f) => f.enabled && f.fetchFullText && (this.feedEntries.get(f.id)?.has(id) ?? false)
     );
@@ -1256,7 +1446,7 @@ class WebMockPlatformAdapter implements PlatformAdapter {
         mediaQueuedCount: 0,
       };
     }
-    return this.fetchArticleFullText(id, expectedContentRevision);
+    return this.fetchArticleFullText(id, expectedContentRevision, expectedTrashGeneration);
   }
 
   async clearClipboard(): Promise<void> {

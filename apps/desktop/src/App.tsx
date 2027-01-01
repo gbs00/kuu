@@ -1,5 +1,21 @@
+import type { DeleteDraft } from "./lib/highlightWriteCoordinator";
+import { trimNote } from "./lib/articleDisplay";
+import { flushSync } from "react-dom";
+import { TrashView, trashError, deletionPrompt } from "./components/TrashView";
+import type { TrashItem } from "@kuu/shared";
+type Draft = {
+  session: string;
+  articleId: string;
+  generation: string;
+  id: string;
+  text: string;
+  baseline: string;
+  revision: number;
+  view: "reader" | "highlights";
+};
+type Decision = "cancel" | "save" | "discard" | "confirm";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_READER_SETTINGS,
   KUU_EVENTS,
@@ -16,7 +32,6 @@ import {
   type FeedItem,
   type FeedRefreshResult,
   type FeedRefreshedPayload,
-  type FullTextFetchResult,
   type HighlightColor,
   type HighlightItem,
   type IngestServerStatus,
@@ -72,7 +87,7 @@ function buildNavArticleListQuery(
   offset: number | null,
   limit = 80
 ): ArticleListQuery | null {
-  if (section === "highlights") return null;
+  if (section === "highlights" || section === "trash") return null;
   const pagination = {
     excludeStress: true,
     search: activeSearch || undefined,
@@ -94,7 +109,7 @@ function buildNavArticleListQuery(
 
 function syncContent(rows: ArticleSummary[], fresh: ArticleDetail, pinToReader = false): ArticleSummary[] {
   const index = rows.findIndex((row) => row.id === fresh.id);
-  if (index < 0) return rows;
+  if (index < 0 || rows[index].trashGeneration !== fresh.trashGeneration) return rows;
   const revision = rows[index].contentRevision;
   if (pinToReader ? revision === fresh.contentRevision : revision > fresh.contentRevision) return rows;
   const { title, displayTitle, excerpt, displayExcerpt, wordCount, readingTimeMin, contentRevision,
@@ -211,12 +226,78 @@ export function App() {
   const articleUpdateSeqRef = useRef(0);
   const selectedArticleIdRef = useRef<string | null>(null);
   const readerStateRef = useRef<LoadedReaderState | null>(null);
+  const drafts = useRef(new Map<string, Draft>());
+  const [held, setHeld] = useState<Draft[]>([]);
+  const [trashNotice, setTrashNotice] = useState("");
+  const [undo, setUndo] = useState<TrashItem | null>(null);
+  const [decision, setDecision] = useState<{
+    text: string;
+    draft: boolean;
+    discard: boolean;
+    resolve: (d: Decision) => void;
+  } | null>(null);
+  const decide = (text: string, draft = false, discard = false) =>
+    new Promise<Decision>((resolve) => setDecision({ text, draft, discard, resolve }));
+  const creating = useRef(0);
+  const [lockedArticle, setLockedArticle] = useState<string | null>(null);
+  const [editorEpoch, setEditorEpoch] = useState(0);
+  const deleting = useRef<string | null>(null);
+  const [previewPending, setPreviewPending] = useState(false);
+  const cancelPreview = useRef(false);
+  // Capture at the window, including when focus is still in the underlying textarea.
+  useLayoutEffect(() => {
+    if (!decision && !previewPending) return;
+    const cancel = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (decision) {
+        decision.resolve("cancel");
+        setDecision(null);
+      } else cancelPreview.current = true;
+    };
+    window.addEventListener("keydown", cancel, true);
+    return () => window.removeEventListener("keydown", cancel, true);
+  }, [decision, previewPending]);
+  const interaction = useRef(0);
+  const session = useRef(0);
+  const fetchSeq = useRef(0);
+  const readerDraft = (
+    key: string,
+    id: string,
+    text: string | null,
+    baseline: string,
+    revision: number
+  ) => {
+    interaction.current++;
+    if (text === null) {
+      drafts.current.delete(key);
+      return;
+    }
+    if (!readerState) return;
+    const { article } = readerState;
+    drafts.current.set(key, {
+      session: key,
+      articleId: article.id,
+      generation: article.trashGeneration,
+      id,
+      text,
+      baseline: drafts.current.get(key)?.baseline ??
+        readerState.highlights.find(h => h.id === id)?.note ?? baseline,
+      revision,
+      view: "reader",
+    });
+  };
   const highlightViewDraftRef = useRef<HighlightDraftState | null>(null);
   const hasActiveNoteEditorRef = useRef(false);
   const hasActiveReadingInteractionRef = useRef(false);
   const fetchArticlesRef = useRef<(opts?: FetchArticlesOpts) => Promise<void>>(async () => {});
   const loadArticleAndHighlightsRef = useRef<
-    (articleId: string | null, attempt?: number, opts?: { isAutoRefresh?: boolean }) => Promise<void>
+    (
+      articleId: string | null,
+      attempt?: number,
+      opts?: { isAutoRefresh?: boolean; explicit?: boolean; epoch?: number; target?: number }
+    ) => Promise<void>
   >(async () => {});
 
   // Explicit hidden/suspended lifecycle state so background events never resurrect unloaded heavy DOM
@@ -226,7 +307,169 @@ export function App() {
   const isSuspendedRef = useRef(false);
   const dirtyWhileSuspendedRef = useRef(false);
   const lastScrollTopRef = useRef(0);
-  const rememberScroll = useCallback((top: number) => { lastScrollTopRef.current = top; }, []);
+  const rememberScroll = useCallback((top: number) => {
+    if (lastScrollTopRef.current !== top) interaction.current++;
+    lastScrollTopRef.current = top;
+  }, []);
+  const retainDrafts = useCallback((id: string) => {
+    const keep = Array.from(drafts.current.values()).filter(
+      (x) => x.articleId === id && x.text !== x.baseline
+    );
+    if (keep.length)
+      setHeld((prev) => [
+        ...prev.filter((x) => !keep.some((k) => k.session === x.session)),
+        ...keep,
+      ]);
+  }, []);
+  const takeListDraft = useCallback((next: React.SetStateAction<HighlightDraftState | null>) => {
+    const previous = highlightViewDraftRef.current;
+    const value = typeof next === "function" ? next(previous) : next;
+    const key = previous?.session ?? "";
+    if (previous && previous.session !== value?.session) drafts.current.delete(key);
+    if (value) {
+      const h = value.highlight;
+      const session = value.session ?? "highlights:" + h.id;
+      drafts.current.set(session, {
+        session,
+        articleId: h.articleId,
+        generation: h.trashGeneration,
+        id: h.id,
+        text: value.draftNote,
+        baseline: h.note,
+        revision: value.revision,
+        view: "highlights",
+      });
+    }
+    highlightViewDraftRef.current = value;
+    setHighlightViewDraft(value);
+  }, []);
+  // Detach obsolete editing sessions synchronously before unmounting either view.
+  const handOff = useCallback(
+    (
+      id: string,
+      g: string,
+      discarded?: DeleteDraft & Pick<Draft, "view">,
+      highlightId?: string
+    ) => {
+      const matches = (x: Draft) =>
+        x.articleId === id &&
+        x.generation === g &&
+        (highlightId === undefined || x.id === highlightId);
+      const exact = (x: Draft) =>
+        discarded &&
+        matches(x) &&
+        discarded.view === x.view &&
+        discarded.session === x.session &&
+        discarded.revision === x.revision &&
+        discarded.text === x.text;
+      const keep: Draft[] = [];
+      for (const x of drafts.current.values()) {
+        if (!matches(x)) continue;
+        const revised = discarded?.session === x.session && discarded.revision !== x.revision;
+        if ((x.text !== x.baseline || revised) && !exact(x)) keep.push({ ...x });
+        drafts.current.delete(x.session);
+      }
+      setHeld((prev) => [
+        ...prev.filter((x) => !exact(x) && !keep.some((k) => k.session === x.session)),
+        ...keep,
+      ]);
+      const list = highlightViewDraftRef.current?.highlight;
+      if (
+        list?.articleId === id &&
+        list.trashGeneration === g &&
+        (highlightId === undefined || list.id === highlightId)
+      ) {
+        takeListDraft(null);
+        if (highlightId === undefined) setEditorEpoch((n) => n + 1);
+      }
+      if (highlightId !== undefined) return;
+      const mounted = readerStateRef.current?.article;
+      if (mounted?.id === id && mounted.trashGeneration === g) {
+        hasActiveNoteEditorRef.current = false;
+        hasActiveReadingInteractionRef.current = false;
+      }
+    },
+    [takeListDraft]
+  );
+
+  const invalidate = useCallback(
+    (id: string, g: string, reopen = false, attempt = 0) => {
+      handOff(id, g);
+      setHighlightsRefreshTick((n) => n + 1);
+      const mounted = readerStateRef.current?.article;
+      if (mounted?.id !== id || mounted.trashGeneration !== g) return;
+      detailSeqRef.current++;
+      mediaFetchSeqRef.current++;
+      fetchSeq.current++;
+      session.current++;
+      latestKnownRevisionRef.current.delete(id);
+      pendingMediaRef.current = null;
+      pendingContentUpgradeRef.current = null;
+      setPendingFullTextArticleId(null);
+      readerStateRef.current = null;
+      setReaderState(null);
+      if (selectedArticleIdRef.current !== id) return;
+      if (reopen) {
+        if (attempt > MAX_DETAIL_RETRY_ON_CONFLICT)
+          setDetailError("文章状态同步冲突，未能完成最新加载，请点击重试。");
+        else void loadArticleAndHighlightsRef.current(id, attempt);
+      } else {
+        setSelectedArticleId(null);
+        setArticles((rows) => rows.filter((row) => row.id !== id || row.trashGeneration !== g));
+      }
+    },
+    [handOff]
+  );
+
+  const staleWrite = useCallback(
+    (id: string, g: string, err: unknown) => {
+      if (!/StaleGeneration|ArticleUnavailable|NotFound/.test(String(err))) return false;
+      invalidate(id, g, !String(err).includes("ArticleUnavailable"));
+      void fetchArticlesRef.current({ preserveSelection: true });
+      return true;
+    },
+    [invalidate]
+  );
+
+  // A timestamp, once observed, cannot be downgraded by a late response.
+  const protection = useRef(
+    new Map<string, Pick<ArticleSummary, "mediaPinnedAt" | "clipFrozenAt">>()
+  );
+  const protect = useCallback(
+    <T extends Pick<ArticleSummary, "id" | "trashGeneration" | "mediaPinnedAt" | "clipFrozenAt">>(
+      row: T
+    ): T => {
+      const key = row.trashGeneration + ":" + row.id;
+      const prior = protection.current.get(key);
+      if (!prior && row.clipFrozenAt == null && row.mediaPinnedAt == null) return row;
+      const times = {
+        clipFrozenAt: prior?.clipFrozenAt ?? row.clipFrozenAt,
+        mediaPinnedAt: prior?.mediaPinnedAt ?? row.mediaPinnedAt,
+      };
+      protection.current.set(key, times);
+      return { ...row, ...times };
+    },
+    []
+  );
+  useEffect(() => {
+    const change = () => {
+      const sel = window.getSelection(),
+        p = document.querySelector(".kuu-prose");
+      if (sel && p && (p.contains(sel.anchorNode) || p.contains(sel.focusNode)))
+        interaction.current++;
+    };
+    document.addEventListener("selectionchange", change);
+    return () => document.removeEventListener("selectionchange", change);
+  }, []);
+  useEffect(() => {
+    session.current++;
+  }, [selectedArticleId, nav]);
+  useEffect(() => {
+    if (undo) {
+      const t = setTimeout(() => setUndo(null), 8000);
+      return () => clearTimeout(t);
+    }
+  }, [undo]);
 
   navRef.current = nav;
   selectedFeedScopeRef.current = selectedFeedScope;
@@ -256,7 +499,7 @@ export function App() {
     }, IDLE_RELEASE_MS);
   }, []);
 
-  const shouldDeferAutoContentSwap = useCallback((): boolean => {
+  const shouldDeferAutoContentSwap = useCallback((explicit = false): boolean => {
     // Keyboard selection may not have produced a mouseup or a popover.
     const selection = window.getSelection();
     const prose = document.querySelector(".kuu-prose");
@@ -266,7 +509,15 @@ export function App() {
       Boolean(selecting) ||
       hasActiveNoteEditorRef.current ||
       hasActiveReadingInteractionRef.current ||
-      lastScrollTopRef.current > 120
+      creating.current > 0 ||
+      highlightCoordinator.getSavingIds().size > 0 ||
+      Array.from(drafts.current.values()).some(
+        (x) =>
+          x.articleId === selectedArticleIdRef.current &&
+          x.generation === readerStateRef.current?.article.trashGeneration &&
+          x.text !== x.baseline
+      ) ||
+      (!explicit && lastScrollTopRef.current > 120)
     );
   }, []);
 
@@ -285,34 +536,15 @@ export function App() {
   }, []);
 
   const handleReadingInteractionChange = useCallback((busy: boolean) => {
+    if (busy) interaction.current++;
     hasActiveReadingInteractionRef.current = busy;
   }, []);
 
   const handleEditingDraftChange = useCallback(
     (editing: boolean) => {
+      if (editing) interaction.current++;
       hasActiveNoteEditorRef.current = editing;
       if (!editing) {
-        const pendingUpgrade = pendingContentUpgradeRef.current;
-        if (
-          pendingUpgrade &&
-          !isSuspendedRef.current &&
-          !hasActiveReadingInteractionRef.current &&
-          lastScrollTopRef.current <= 120 &&
-          pendingUpgrade.articleId === selectedArticleIdRef.current
-        ) {
-          pendingContentUpgradeRef.current = null;
-          setPendingFullTextArticleId(null);
-          const mounted = readerStateRef.current;
-          if (
-            !mounted ||
-            mounted.article.id !== pendingUpgrade.articleId ||
-            pendingUpgrade.contentRevision > mounted.article.contentRevision
-          ) {
-            void loadArticleAndHighlightsRef.current(pendingUpgrade.articleId, 0, {
-              isAutoRefresh: true,
-            });
-          }
-        }
         if (isWindowHiddenRef.current && !isSuspendedRef.current) {
           scheduleIdleRelease();
         }
@@ -379,7 +611,8 @@ export function App() {
 
   // Single App-level subscriber synchronizing highlight mutations, per-ID busy locks,
   // persisted HighlightsView drafts, and cross-view error banners across ReaderView & HighlightsView.
-  useEffect(() => {
+  // Subscribe before child passive listeners can detach a deleted editor.
+  useLayoutEffect(() => {
     return highlightCoordinator.subscribe((event) => {
       if (event.type === "state") {
         setSavingHighlightIds(event.savingIds);
@@ -388,55 +621,87 @@ export function App() {
       }
       if (event.type === "updated") {
         const { id, item, submittedNote, draftRevisionAtSubmit, source } = event;
+        const mounted = readerStateRef.current?.article;
+        if (mounted?.id === item.articleId && mounted.trashGeneration !== item.trashGeneration)
+          return;
         setHighlightWriteError(null);
         bumpArticleDetailVersion(item.articleId);
         setReaderState((prev) =>
-          prev && prev.article.id === item.articleId
+          prev &&
+          prev.article.id === item.articleId &&
+          prev.article.trashGeneration === item.trashGeneration
             ? {
                 ...prev,
                 highlights: prev.highlights.map((h) => (h.id === id ? item : h)),
               }
             : prev
         );
-        setHighlightViewDraft((prev) => {
-          if (!prev || prev.highlight.id !== id) return prev;
-          if (source === "reader") {
-            if (submittedNote === undefined) {
-              return { ...prev, highlight: item };
-            }
-            // Only clear an older HighlightsView draft if it already existed at ReaderView submit time
-            // and was NOT modified afterwards; newer drafts survive with updated DB baseline.
-            if (draftRevisionAtSubmit !== undefined && prev.revision === draftRevisionAtSubmit) {
-              return null;
-            }
-            return { ...prev, highlight: item };
-          }
+        takeListDraft((prev) => {
           if (
+            !prev ||
+            prev.highlight.id !== id ||
+            prev.highlight.trashGeneration !== item.trashGeneration
+          )
+            return prev;
+          if (
+            source === "highlights" &&
+            prev.session === event.session &&
             submittedNote !== undefined &&
             prev.draftNote === submittedNote &&
-            (draftRevisionAtSubmit === undefined || prev.revision === draftRevisionAtSubmit)
-          ) {
+            item.note === trimNote(submittedNote) &&
+            prev.revision === draftRevisionAtSubmit
+          )
             return null;
-          }
           return { ...prev, highlight: item };
         });
+        for (const d of drafts.current.values()) {
+          if (
+            d.id === id &&
+            d.articleId === item.articleId &&
+            d.generation === item.trashGeneration
+          ) {
+            if (
+              d.view === source &&
+              d.session === event.session &&
+              d.revision === draftRevisionAtSubmit &&
+              d.text === submittedNote &&
+              item.note === trimNote(submittedNote)
+            )
+              drafts.current.delete(d.session);
+            else d.baseline = item.note;
+          }
+        }
+        if (submittedNote !== undefined && item.note === trimNote(submittedNote)) {
+          setHeld((prev) =>
+            prev.filter(
+              (d) =>
+                d.session !== event.session ||
+                d.revision !== draftRevisionAtSubmit ||
+                d.text !== submittedNote
+            )
+          );
+        }
         if (source === "reader") {
           setHighlightsRefreshTick((t) => t + 1);
         }
         return;
       }
-      if (event.type === "article-deleted") {
-        setHighlightViewDraft((prev) =>
-          prev?.highlight.articleId === event.articleId ? null : prev
-        );
-        return;
-      }
+      // handOff already detached just the confirmed generation before broadcasting.
+      if (event.type === "article-deleted") return;
       if (event.type === "deleted") {
         const { id, articleId, deleted, source } = event;
+        if (!deleted || !articleId) return;
+        handOff(articleId, event.generation, event.draft && { ...event.draft, view: source }, id);
+        const active = readerStateRef.current?.article;
+        if (active?.id === articleId && active.trashGeneration !== event.generation) return;
+        if (
+          highlightViewDraftRef.current?.highlight.id === id &&
+          highlightViewDraftRef.current.highlight.trashGeneration !== event.generation
+        )
+          return;
         setHighlightWriteError(null);
         bumpArticleDetailVersion(articleId);
         articleListWriteSeqRef.current += 1;
-        setHighlightViewDraft((prev) => (prev?.highlight.id === id ? null : prev));
         setReaderState((prev) =>
           prev && (!articleId || prev.article.id === articleId)
             ? { ...prev, highlights: prev.highlights.filter((h) => h.id !== id) }
@@ -457,11 +722,19 @@ export function App() {
         return;
       }
       if (event.type === "error") {
+        if (
+          event.articleId &&
+          event.generation &&
+          staleWrite(event.articleId, event.generation, event.message)
+        ) {
+          setHighlightWriteError("文章或高亮已变化，未保存的批注已保留。");
+          return;
+        }
         const prefix = event.op === "update" ? "保存批注失败：" : "删除高亮失败：";
         setHighlightWriteError(`${prefix}${event.message}`);
       }
     });
-  }, [highlightCoordinator, bumpArticleDetailVersion]);
+  }, [highlightCoordinator, bumpArticleDetailVersion, handOff]);
 
   // Decoupled from selectedArticleId so selecting an article NEVER resets virtual list pagination!
   // Fenced by articleListWriteSeqRef so stale list reads NEVER overwrite fresher highlightCount mutations.
@@ -572,7 +845,12 @@ export function App() {
             })()
           : collected;
 
-      setArticles((prev) => (isAppend ? [...prev, ...finalItems] : finalItems));
+      const current = readerStateRef.current?.article;
+      const incoming = current && finalItems.find((x) => x.id === current.id);
+      if (incoming && current && incoming.trashGeneration !== current.trashGeneration)
+        invalidate(current.id, current.trashGeneration, true);
+      const merged = finalItems.map(protect);
+      setArticles((prev) => (isAppend ? [...prev, ...merged] : merged));
       setTotalArticles(lastTotalCount);
       setNextCursor(lastNextCursor);
       setNextOffset(lastNextOffset);
@@ -599,7 +877,10 @@ export function App() {
   const activeFeedScopeForList = nav === "feeds" ? selectedFeedScope : "";
 
   useEffect(() => {
-    if (nav === "highlights") return;
+    if (nav === "highlights" || nav === "trash") {
+      listSeqRef.current++;
+      return;
+    }
     // Immediately invalidate in-flight list requests and reset stale cursors before debounce fires
     listSeqRef.current += 1;
     setNextCursor(null);
@@ -617,10 +898,14 @@ export function App() {
     async (
       articleId: string | null,
       attempt = 0,
-      opts?: { isAutoRefresh?: boolean }
+      opts?: { isAutoRefresh?: boolean; explicit?: boolean; epoch?: number; target?: number }
     ) => {
       const seq = ++detailSeqRef.current;
+      const epoch = opts?.epoch ?? interaction.current;
+      const token = session.current;
+      const initial = readerStateRef.current?.article;
       if (!articleId || isSuspendedRef.current) {
+        if (initial) retainDrafts(initial.id);
         pendingMediaRef.current = null;
         pendingContentUpgradeRef.current = null;
         setReaderState(null);
@@ -640,6 +925,7 @@ export function App() {
 
       // Immediately clear mismatched previous article when switching targets so UI never shows stale A while B fails
       if (readerStateRef.current && readerStateRef.current.article.id !== articleId) {
+        retainDrafts(readerStateRef.current.article.id);
         setReaderState(null);
         setPendingFullTextArticleId(null);
         lastScrollTopRef.current = 0;
@@ -657,7 +943,8 @@ export function App() {
           return;
         }
         if (!detail) {
-          setReaderState(null);
+          if (initial?.id === articleId) invalidate(articleId, initial.trashGeneration);
+          else setReaderState(null);
           setDetailError("未找到该文章，可能已被删除。");
           return;
         }
@@ -678,26 +965,84 @@ export function App() {
           offset += page.items.length;
         }
 
+        // Detail and paged highlights use separate read snapshots. Never render
+        // a mixed generation or reset the retry budget during recovery.
+        if (token !== session.current) return;
+        // An empty page carries no generation. A missing editor target can
+        // likewise mean the parent disappeared between the two reads.
+        // A draft may open while getMetadata is in flight. Always consult
+        // the live sessions, including the last check before committing.
+        const missingEditor = () =>
+          Array.from(drafts.current.values()).some(
+            (d) =>
+              d.articleId === articleId &&
+              d.generation === detail.trashGeneration &&
+              !allHighlights.some((h) => h.id === d.id)
+          );
+        let conflict = allHighlights.some((h) => h.trashGeneration !== detail.trashGeneration);
+        if (!allHighlights.length || missingEditor() || allHighlights.length < detail.highlightCount) {
+          const parent = await platform.getMetadata(articleId);
+          if (
+            isSuspendedRef.current ||
+            token !== session.current ||
+            seq !== detailSeqRef.current ||
+            selectedArticleIdRef.current !== articleId
+          )
+            return;
+          if (!parent) {
+            const mounted = readerStateRef.current?.article;
+            if (mounted?.id === articleId) invalidate(articleId, mounted.trashGeneration);
+            else {
+              handOff(articleId, detail.trashGeneration);
+              setSelectedArticleId(null);
+              setArticles((rows) => rows.filter((row) => row.id !== articleId));
+            }
+            void fetchArticlesRef.current({ preserveSelection: true });
+            void fetchFeeds();
+            return;
+          }
+          conflict ||= parent.trashGeneration !== detail.trashGeneration;
+        }
+        const recoverConflict = () => {
+          const mounted = readerStateRef.current?.article;
+          if (mounted?.id === articleId) {
+            // Hand off drafts and unmount stale editor state before a same-generation
+            // retry can be batched into the same React commit.
+            flushSync(() => invalidate(articleId, mounted.trashGeneration, true, attempt + 1));
+          } else {
+            handOff(articleId, detail.trashGeneration);
+            if (attempt < MAX_DETAIL_RETRY_ON_CONFLICT)
+              void loadArticleAndHighlights(articleId, attempt + 1, { ...opts, epoch });
+            else setDetailError("文章状态同步冲突，未能完成最新加载，请点击重试。");
+          }
+          void fetchArticlesRef.current({ preserveSelection: true });
+          void fetchFeeds();
+        };
+        if (conflict) return recoverConflict();
+
         // Verify unified article+highlight write version BEFORE committing either article or highlights
         const currentVer = articleDetailVersionRef.current.get(articleId) ?? 0;
         if (currentVer !== verAtStart) {
           if (attempt < MAX_DETAIL_RETRY_ON_CONFLICT) {
-            void loadArticleAndHighlights(articleId, attempt + 1, opts);
+            void loadArticleAndHighlights(articleId, attempt + 1, { ...opts, epoch });
           } else {
             setDetailError("文章状态同步冲突，未能完成最新加载，请点击重试。");
           }
           return;
         }
 
-        let finalDetail = detail;
+        if (missingEditor()) return recoverConflict();
+
+        let finalDetail = protect(detail);
         const pendingMedia = pendingMediaRef.current;
         if (
           pendingMedia &&
           pendingMedia.articleId === detail.id &&
+          pendingMedia.trashGeneration === detail.trashGeneration &&
           pendingMedia.contentRevision === detail.contentRevision
         ) {
           finalDetail = {
-            ...detail,
+            ...finalDetail,
             leadImageHash: pendingMedia.leadImageHash ?? detail.leadImageHash,
             mediaMap: {
               ...detail.mediaMap,
@@ -718,7 +1063,7 @@ export function App() {
             return;
           }
           if (attempt < MAX_DETAIL_RETRY_ON_CONFLICT) {
-            void loadArticleAndHighlights(articleId, attempt + 1, opts);
+            void loadArticleAndHighlights(articleId, attempt + 1, { ...opts, epoch });
           } else {
             setDetailError("文章正文正在更新，未能同步至最新版本，请点击重试。");
           }
@@ -726,33 +1071,55 @@ export function App() {
         }
         recordKnownRevision(articleId, finalDetail.contentRevision);
 
-        // P1-B: Final pre-commit interaction check for automatic reloads!
-        // If user started selecting text / editing / scrolling AFTER the auto-reload began,
-        // keep current reader content untouched and surface the non-disruptive ready banner instead.
-        const mountedNow = readerStateRef.current;
+        // One final gate for retries, refreshes, explicit swaps and version catch-up.
+        const mounted = readerStateRef.current?.article;
         if (
-          opts?.isAutoRefresh &&
-          mountedNow &&
-          mountedNow.article.id === finalDetail.id &&
-          finalDetail.contentRevision > mountedNow.article.contentRevision &&
-          (pendingContentUpgradeRef.current?.articleId === finalDetail.id || shouldDeferAutoContentSwap())
-        ) {
-          recordPendingContentUpgrade(finalDetail.id, finalDetail.contentRevision);
+          token !== session.current ||
+          seq !== detailSeqRef.current ||
+          selectedArticleIdRef.current !== articleId
+        )
           return;
+        if (mounted?.id === articleId) {
+          if (
+            initial?.trashGeneration !== mounted.trashGeneration ||
+            initial.contentRevision !== mounted.contentRevision
+          )
+            return;
+          if (mounted.trashGeneration !== detail.trashGeneration) {
+            invalidate(articleId, mounted.trashGeneration, true, attempt + 1);
+            void fetchArticlesRef.current({ preserveSelection: true });
+            void fetchFeeds();
+            return;
+          }
+          if (detail.contentRevision < mounted.contentRevision) return;
+          if (mounted.clipFrozenAt != null && finalDetail.clipFrozenAt == null)
+            finalDetail = { ...finalDetail, clipFrozenAt: mounted.clipFrozenAt };
+          if (detail.contentRevision === mounted.contentRevision) {
+            if (detail.contentMarkdown !== mounted.contentMarkdown) return;
+          } else if (
+            epoch !== interaction.current ||
+            shouldDeferAutoContentSwap(opts?.explicit) ||
+            (opts?.explicit
+              ? opts.target !== detail.contentRevision
+              : pendingContentUpgradeRef.current?.articleId === articleId)
+          ) {
+            recordPendingContentUpgrade(articleId, detail.contentRevision);
+            return;
+          }
         }
-
-        if (
-          pendingContentUpgradeRef.current &&
-          pendingContentUpgradeRef.current.articleId === finalDetail.id &&
-          pendingContentUpgradeRef.current.contentRevision <= finalDetail.contentRevision
-        ) {
-          pendingContentUpgradeRef.current = null;
-          setPendingFullTextArticleId((prev) => (prev === finalDetail.id ? null : prev));
-        }
-
-        setDetailError(null);
-        setReaderState({ article: finalDetail, highlights: allHighlights });
-        setArticles((prev) => syncContent(prev, finalDetail));
+        if (missingEditor()) return recoverConflict();
+        flushSync(() => {
+          if (
+            pendingContentUpgradeRef.current?.articleId === articleId &&
+            pendingContentUpgradeRef.current.contentRevision <= detail.contentRevision
+          ) {
+            pendingContentUpgradeRef.current = null;
+            setPendingFullTextArticleId(null);
+          }
+          setDetailError(null);
+          setReaderState({ article: finalDetail, highlights: allHighlights });
+          setArticles((prev) => syncContent(prev, finalDetail));
+        });
       } catch (err) {
         console.error("[kuu] loadArticle failed:", err);
         if (
@@ -765,7 +1132,7 @@ export function App() {
         }
       }
     },
-    [recordKnownRevision]
+    [recordKnownRevision, retainDrafts, shouldDeferAutoContentSwap, recordPendingContentUpgrade, handOff, invalidate, fetchFeeds]
   );
 
   useEffect(() => {
@@ -774,8 +1141,72 @@ export function App() {
 
   useEffect(() => {
     if (isSuspendedRef.current) return;
-    loadArticleAndHighlights(selectedArticleId);
-  }, [selectedArticleId, loadArticleAndHighlights]);
+    if (selectedArticleId && readerStateRef.current?.article.id === selectedArticleId) return;
+    void loadArticleAndHighlights(selectedArticleId);
+  }, [selectedArticleId, nav, loadArticleAndHighlights]);
+  const selectRow = (id: string) => {
+    if (id === selectedArticleIdRef.current && readerStateRef.current?.article.id !== id) {
+      session.current++;
+      void loadArticleAndHighlights(id);
+    } else setSelectedArticleId(id);
+  };
+
+  const refreshMetadata = useCallback(
+    async (id: string) => {
+      if (!platform.getMetadata) return;
+      const version = articleDetailVersionRef.current.get(id);
+      const original = readerStateRef.current?.article;
+      const draft = highlightViewDraftRef.current?.highlight;
+      const meta = await platform.getMetadata(id).catch(() => undefined);
+      if (meta === undefined) return;
+      const current = readerStateRef.current?.article;
+      if (draft?.articleId === id && draft.trashGeneration !== meta?.trashGeneration)
+        handOff(id, draft.trashGeneration);
+      if (original?.id === id && original.trashGeneration !== meta?.trashGeneration) {
+        invalidate(id, original.trashGeneration, !!meta);
+        void fetchArticlesRef.current({ preserveSelection: true });
+        void fetchFeeds();
+        return;
+      }
+      if (!meta) return;
+      const times = protect({ ...meta, id });
+      const merge = <T extends ArticleSummary>(a: T): T =>
+        a.id !== id || a.trashGeneration !== meta.trashGeneration
+          ? a
+          : {
+              ...a,
+              ...(version === articleDetailVersionRef.current.get(id) &&
+              a.contentRevision === meta.contentRevision
+                ? {
+                    author: meta.author,
+                    tags: meta.tags,
+                    publishedAt: meta.publishedAt,
+                    siteName: meta.siteName,
+                  }
+                : {}),
+              clipFrozenAt: a.clipFrozenAt ?? times.clipFrozenAt,
+              mediaPinnedAt: a.mediaPinnedAt ?? times.mediaPinnedAt,
+            };
+      setArticles((rows) => rows.map(merge));
+      setReaderState((prev) =>
+        prev?.article.id === id ? { ...prev, article: merge(prev.article) } : prev
+      );
+      if (current?.id === id && meta.contentRevision > current.contentRevision)
+        recordPendingContentUpgrade(id, meta.contentRevision);
+    },
+    [handOff, invalidate, fetchFeeds, recordPendingContentUpgrade]
+  );
+
+  useEffect(() => {
+    const focus = () => {
+      const id = selectedArticleIdRef.current;
+      const draft = highlightViewDraftRef.current?.highlight.articleId;
+      if (id) void refreshMetadata(id);
+      if (draft && draft !== id) void refreshMetadata(draft);
+    };
+    window.addEventListener("focus", focus);
+    return () => window.removeEventListener("focus", focus);
+  }, [refreshMetadata]);
 
   // Race-free Tauri event listener lifecycle using shared KUU_EVENTS + ArticleEventPayload contract
   useEffect(() => {
@@ -793,6 +1224,42 @@ export function App() {
       });
     };
 
+    register(
+      listen<ArticleEventPayload>(KUU_EVENTS.ARTICLE_METADATA_UPDATED, (e) => {
+        const p = e.payload;
+        if (!p?.articleId) return;
+        if (p.trashGeneration != null) {
+          const times = protect({
+            id: p.articleId,
+            trashGeneration: p.trashGeneration,
+            clipFrozenAt: p.clipFrozenAt,
+            mediaPinnedAt: p.mediaPinnedAt,
+          });
+          const merge = <T extends ArticleSummary>(x: T): T =>
+            x.id === p.articleId && x.trashGeneration === p.trashGeneration
+              ? {
+                  ...x,
+                  clipFrozenAt: x.clipFrozenAt ?? times.clipFrozenAt,
+                  mediaPinnedAt: x.mediaPinnedAt ?? times.mediaPinnedAt,
+                }
+              : x;
+          setReaderState((prev) => prev && { ...prev, article: merge(prev.article) });
+          setArticles((rows) => rows.map(merge));
+        }
+        void refreshMetadata(p.articleId);
+      })
+    );
+    register(
+      listen(KUU_EVENTS.TRASH_CHANGED, () => {
+        if (deleting.current) return;
+        if (selectedArticleIdRef.current) void refreshMetadata(selectedArticleIdRef.current);
+        const editing = highlightViewDraftRef.current?.highlight.articleId;
+        if (editing && editing !== selectedArticleIdRef.current) void refreshMetadata(editing);
+        void fetchFeeds();
+        setHighlightsRefreshTick((t) => t + 1);
+        void fetchArticlesRef.current({ preserveSelection: true });
+      })
+    );
     register(
       listen<ArticleEventPayload>(KUU_EVENTS.ARTICLE_CLIPPED, (event) => {
         if (isSuspendedRef.current) {
@@ -823,6 +1290,8 @@ export function App() {
         }
         const readyId = event.payload?.articleId;
         if (!readyId || readyId !== selectedArticleIdRef.current) return;
+        const epoch = interaction.current;
+        const token = session.current;
         const mediaSeq = ++mediaFetchSeqRef.current;
         void platform
           .getArticleMedia(readyId)
@@ -831,12 +1300,20 @@ export function App() {
               disposed ||
               isSuspendedRef.current ||
               !media ||
+              token !== session.current ||
               mediaSeq !== mediaFetchSeqRef.current ||
               selectedArticleIdRef.current !== readyId
             ) {
               return;
             }
             const mounted = readerStateRef.current;
+            if (
+              (event.payload.trashGeneration != null &&
+                event.payload.trashGeneration !== media.trashGeneration) ||
+              (mounted?.article.id === readyId &&
+                mounted.article.trashGeneration !== media.trashGeneration)
+            )
+              return;
             recordKnownRevision(readyId, media.contentRevision);
             if (!mounted || mounted.article.id !== readyId) {
               pendingMediaRef.current = media;
@@ -865,10 +1342,14 @@ export function App() {
                   },
                 };
               });
-            } else if (pendingContentUpgradeRef.current?.articleId !== readyId && !shouldDeferAutoContentSwap()) {
+            } else if (
+              epoch === interaction.current &&
+              pendingContentUpgradeRef.current?.articleId !== readyId &&
+              !shouldDeferAutoContentSwap()
+            ) {
               pendingContentUpgradeRef.current = null;
               setPendingFullTextArticleId(null);
-              void loadArticleAndHighlights(readyId, 0, { isAutoRefresh: true });
+              void loadArticleAndHighlights(readyId, 0, { isAutoRefresh: true, epoch });
             } else {
               recordPendingContentUpgrade(readyId, media.contentRevision);
             }
@@ -886,6 +1367,13 @@ export function App() {
         if (!updatedId || typeof newRevision !== "number") return;
 
         // Always record highest known revision even if initial load is still in flight or suspended
+        const parent = readerStateRef.current?.article;
+        if (
+          parent?.id === updatedId &&
+          event.payload.trashGeneration != null &&
+          event.payload.trashGeneration !== parent.trashGeneration
+        )
+          return;
         recordKnownRevision(updatedId, newRevision);
 
         if (isSuspendedRef.current) {
@@ -995,6 +1483,9 @@ export function App() {
     register(
       listen(KUU_EVENTS.WINDOW_SHOWN, () => {
         isWindowHiddenRef.current = false;
+        if (selectedArticleIdRef.current) void refreshMetadata(selectedArticleIdRef.current);
+        const edited = highlightViewDraftRef.current?.highlight.articleId;
+        if (edited && edited !== selectedArticleIdRef.current) void refreshMetadata(edited);
         if (idleTimerRef.current !== null) {
           window.clearTimeout(idleTimerRef.current);
           idleTimerRef.current = null;
@@ -1042,7 +1533,7 @@ export function App() {
   }, []);
 
   const handleUpdateArticle = async (patch: {
-    status?: "inbox" | "library" | "archive" | "trash";
+    status?: "inbox" | "library" | "archive";
     isStarred?: boolean;
     title?: string;
   }) => {
@@ -1050,7 +1541,22 @@ export function App() {
     if (!current || current.article.id !== selectedArticleIdRef.current) return;
     const targetId = current.article.id;
     const updateSeq = ++articleUpdateSeqRef.current;
-    const updated = await platform.updateArticle(targetId, patch);
+    if (deleting.current === targetId) return;
+    const response = await platform
+      .updateArticle(targetId, patch, current.article.trashGeneration)
+      .catch((error) => {
+        setTrashNotice(trashError(error));
+        if (!staleWrite(targetId, current.article.trashGeneration, error))
+          void refreshMetadata(targetId);
+        return null;
+      });
+    if (!response) return;
+    const updated = protect(response);
+    if (
+      updated.trashGeneration !== current.article.trashGeneration ||
+      readerStateRef.current?.article.trashGeneration !== updated.trashGeneration
+    )
+      return;
     bumpArticleDetailVersion(targetId);
     articleListWriteSeqRef.current += 1;
     if (
@@ -1070,13 +1576,20 @@ export function App() {
         recordPendingContentUpgrade(targetId, pendingNewerRev);
       }
       setReaderState((prev) => {
-        if (!prev || prev.article.id !== targetId) return prev;
+        if (
+          !prev ||
+          prev.article.id !== targetId ||
+          prev.article.trashGeneration !== updated.trashGeneration
+        )
+          return prev;
         // Metadata updates (star/archive/library/title) NEVER silently swap out a newer pending contentRevision
         if (prev.article.contentRevision !== updated.contentRevision) {
           return {
             ...prev,
             article: {
               ...prev.article,
+              clipFrozenAt: prev.article.clipFrozenAt ?? updated.clipFrozenAt,
+              mediaPinnedAt: prev.article.mediaPinnedAt ?? updated.mediaPinnedAt,
               status: updated.status,
               isStarred: updated.isStarred,
               tags: updated.tags,
@@ -1085,7 +1598,14 @@ export function App() {
             },
           };
         }
-        return { ...prev, article: updated };
+        return {
+          ...prev,
+          article: {
+            ...updated,
+            clipFrozenAt: prev.article.clipFrozenAt ?? updated.clipFrozenAt,
+            mediaPinnedAt: prev.article.mediaPinnedAt ?? updated.mediaPinnedAt,
+          },
+        };
       });
     }
     if (!isSuspendedRef.current) {
@@ -1097,23 +1617,112 @@ export function App() {
     const current = readerStateRef.current;
     if (!current || current.article.id !== selectedArticleIdRef.current) return;
     const id = current.article.id;
-    await platform.deleteArticle(id);
-    highlightCoordinator.notifyArticleDeleted(id);
-    latestKnownRevisionRef.current.delete(id);
-    bumpArticleDetailVersion(id);
-    articleListWriteSeqRef.current += 1;
-    if (selectedArticleIdRef.current === id) {
-      setReaderState(null);
-      setSelectedArticleId(null);
+    if (deleting.current) return;
+    if (
+      creating.current ||
+      highlightCoordinator.getSavingIds().size ||
+      highlightCoordinator.getDeletingIds().size
+    ) {
+      setTrashNotice("批注正在保存或删除，请稍后重试。");
+      return;
     }
-    setHighlightViewDraft((prev) => (prev?.highlight.articleId === id ? null : prev));
-    setHighlightsRefreshTick((t) => t + 1);
-    void fetchFeeds();
-    fetchArticlesRef.current({ cursor: null, offset: 0, append: false });
+    const g = current.article.trashGeneration;
+    const dirty = () =>
+      Array.from(drafts.current.values()).filter(
+        (d) => d.articleId === id && d.generation === g && d.text !== d.baseline
+      );
+    const pending = dirty().map((x) => ({ ...x }));
+    if (pending.length > 1) {
+      retainDrafts(id);
+      setTrashNotice("有多份未保存的批注，请分别处理后再删除。");
+      return;
+    }
+    deleting.current = id;
+    const unlock = highlightCoordinator.guardArticle(id);
+    let saved = false;
+    try {
+      const d = pending[0];
+      const snapshot = JSON.stringify(pending);
+      if (d) {
+        const choice = await decide("这篇文章还有未保存的批注。", true);
+        if (choice === "cancel" || snapshot !== JSON.stringify(dirty())) return;
+        if (choice === "save") {
+          await highlightCoordinator.updateHighlight({ id: d.id, note: d.text }, d.view, {
+            draftRevisionAtSubmit: d.revision,
+            generation: g,
+            articleId: id,
+            session: d.session,
+            authorizedSave: true,
+          });
+          saved = true;
+          if (dirty().length) throw new Error("TrashChanged");
+        }
+      }
+      cancelPreview.current = false;
+      setPreviewPending(true);
+      const preview = await platform.deletePreview(id, g);
+      setPreviewPending(false);
+      if (cancelPreview.current) return;
+      if ((await decide(deletionPrompt([preview], "move"))) !== "confirm") return;
+      if (
+        (saved ? dirty().length > 0 : snapshot !== JSON.stringify(dirty())) ||
+        selectedArticleIdRef.current !== id
+      )
+        throw new Error("TrashChanged");
+      setLockedArticle(id);
+      const moved = await platform.deleteArticle(preview);
+      handOff(id, g, saved ? undefined : d);
+      if (
+        readerStateRef.current?.article.id === id &&
+        readerStateRef.current.article.trashGeneration !== g
+      )
+        return;
+      setUndo(moved);
+      setTrashNotice("");
+      highlightCoordinator.notifyArticleDeleted(id, g);
+      latestKnownRevisionRef.current.delete(id);
+      bumpArticleDetailVersion(id);
+      articleListWriteSeqRef.current++;
+      if (selectedArticleIdRef.current === id) {
+        detailSeqRef.current++;
+        setReaderState(null);
+        setSelectedArticleId(null);
+      }
+      setHighlightsRefreshTick((t) => t + 1);
+      void fetchFeeds();
+      void fetchArticlesRef.current({ cursor: null, offset: 0, append: false });
+    } catch (e) {
+      staleWrite(id, g, e);
+      setTrashNotice(saved ? "批注已保存，文章未移入回收站。" : trashError(e));
+      retainDrafts(id);
+    } finally {
+      setPreviewPending(false);
+      setLockedArticle(null);
+      unlock();
+      deleting.current = null;
+    }
   };
 
   const handleCreateHighlight = async (input: CreateHighlightInput): Promise<HighlightItem> => {
-    const created = await platform.createHighlight(input);
+    const parent = readerStateRef.current?.article;
+    if (!parent || parent.id !== input.articleId || deleting.current === input.articleId)
+      throw new Error("文章状态已变化");
+    creating.current++;
+    interaction.current++;
+    const created = await platform
+      .createHighlight(input, parent.trashGeneration)
+      .catch((e) => {
+        staleWrite(input.articleId, parent.trashGeneration, e);
+        throw e;
+      })
+      .finally(() => {
+        creating.current--;
+      });
+    if (
+      readerStateRef.current?.article.trashGeneration !== created.trashGeneration ||
+      readerStateRef.current?.article.id !== input.articleId
+    )
+      return created;
     highlightCoordinator.bumpWriteEpoch();
     bumpArticleDetailVersion(input.articleId);
     articleListWriteSeqRef.current += 1;
@@ -1136,97 +1745,109 @@ export function App() {
     patch: { color?: HighlightColor; note?: string }
   ) => {
     setHighlightWriteError(null);
-    const currentDraft = highlightViewDraftRef.current;
-    const draftRevisionAtSubmit =
-      currentDraft && currentDraft.highlight.id === id ? currentDraft.revision : undefined;
+    const a = readerState?.article;
+    if (!a) throw new Error("文章状态已变化");
+    interaction.current++;
+    const draft = Array.from(drafts.current.values())
+      .reverse()
+      .find((x) => x.id === id && x.view === "reader" && x.generation === a.trashGeneration);
     await highlightCoordinator.updateHighlight({ id, ...patch }, "reader", {
-      draftRevisionAtSubmit,
+      articleId: a.id,
+      generation: a.trashGeneration,
+      session: draft?.session,
+      draftRevisionAtSubmit: draft?.revision,
     });
   };
 
   // Routes through the shared HighlightWriteCoordinator so ReaderView and HighlightsView
   // enforce one per-ID save/delete mutex and share deduplicated in-flight Promises.
-  const handleDeleteHighlight = async (id: string): Promise<boolean> => {
+  const handleDeleteHighlight = async (id: string, draft?: DeleteDraft): Promise<boolean> => {
     setHighlightWriteError(null);
     const targetArticleId =
       readerStateRef.current?.highlights.find((h) => h.id === id)?.articleId ??
       readerStateRef.current?.article.id ??
       null;
+    const h = readerState?.highlights.find((x) => x.id === id);
+    if (!h) return false;
     return highlightCoordinator.deleteHighlight(id, {
+      generation: h.trashGeneration,
       articleId: targetArticleId,
       source: "reader",
+      draft,
     });
   };
 
-  const applyFullTextFetchResult = useCallback(
-    (
-      articleId: string,
-      result: FullTextFetchResult,
-      allowImmediateSwapWhenInteractive: boolean
-    ): FullTextFetchResult => {
-      recordKnownRevision(articleId, result.article.contentRevision);
-      const mounted = readerStateRef.current;
-      const hasNewerRevision = Boolean(
-        mounted &&
-          mounted.article.id === articleId &&
-          result.article.contentRevision > mounted.article.contentRevision
+  const requestFullText = useCallback(
+    async (id: string, rev: number, auto: boolean) => {
+      const before = readerStateRef.current?.article;
+      if (
+        !before ||
+        before.id !== id ||
+        before.contentRevision !== rev ||
+        before.clipFrozenAt != null
+      )
+        throw new Error("ArticleFrozen");
+      const seq = ++fetchSeq.current,
+        token = session.current,
+        epoch = interaction.current;
+      const result = await (
+        auto
+          ? platform.fetchArticleFullTextAuto(id, rev, before.trashGeneration)
+          : platform.fetchArticleFullText(id, rev, before.trashGeneration)
+      ).catch((e) => {
+        if (!staleWrite(id, before.trashGeneration, e) && /ArticleFrozen/.test(String(e)))
+          void refreshMetadata(id);
+        throw e;
+      });
+      if (result.article.trashGeneration !== before.trashGeneration) {
+        invalidate(id, before.trashGeneration, true);
+        throw new Error("StaleGeneration");
+      }
+      const mounted = readerStateRef.current?.article;
+      if (
+        fetchSeq.current !== seq ||
+        session.current !== token ||
+        isSuspendedRef.current ||
+        selectedArticleIdRef.current !== id ||
+        mounted?.id !== id ||
+        mounted.trashGeneration !== before.trashGeneration ||
+        result.article.id !== id ||
+        result.article.trashGeneration !== before.trashGeneration
+      )
+        return result;
+      if (result.article.clipFrozenAt != null) void refreshMetadata(id);
+      const target = Math.max(
+        result.article.contentRevision,
+        latestKnownRevisionRef.current.get(id) ?? 0
       );
-      if (result.upgraded || hasNewerRevision) {
-        bumpArticleDetailVersion(articleId);
-        articleListWriteSeqRef.current += 1;
-        if (!isSuspendedRef.current && selectedArticleIdRef.current === articleId) {
-          const deferSwap = pendingContentUpgradeRef.current?.articleId === articleId ||
-            (!allowImmediateSwapWhenInteractive && shouldDeferAutoContentSwap());
-          if (deferSwap) {
-            recordPendingContentUpgrade(articleId, result.article.contentRevision);
-            return result;
-          } else if (result.upgraded) {
-            pendingContentUpgradeRef.current = null;
-            setPendingFullTextArticleId(null);
-            setReaderState((prev) => {
-              if (!prev || prev.article.id !== articleId) return prev;
-              if (prev.article.contentRevision > result.article.contentRevision) return prev;
-              return { ...prev, article: result.article };
-            });
-          } else if (!hasActiveNoteEditorRef.current) {
-            pendingContentUpgradeRef.current = null;
-            setPendingFullTextArticleId(null);
-            void loadArticleAndHighlights(articleId, 0, {
-              isAutoRefresh: !allowImmediateSwapWhenInteractive,
-            });
-            return result;
-          } else {
-            recordPendingContentUpgrade(articleId, result.article.contentRevision);
-            return result;
-          }
-        }
-        setArticles((prev) => syncContent(prev, result.article));
+      if (target > mounted.contentRevision) {
+        recordKnownRevision(id, target);
+        articleListWriteSeqRef.current++;
+        if (
+          epoch !== interaction.current ||
+          shouldDeferAutoContentSwap() ||
+          pendingContentUpgradeRef.current?.articleId === id
+        )
+          recordPendingContentUpgrade(id, target);
+        else await loadArticleAndHighlights(id, 0, { epoch, isAutoRefresh: auto });
       }
       return result;
     },
     [
-      bumpArticleDetailVersion,
       loadArticleAndHighlights,
+      shouldDeferAutoContentSwap,
       recordKnownRevision,
       recordPendingContentUpgrade,
-      shouldDeferAutoContentSwap,
+      refreshMetadata,
     ]
   );
-
   const handleFetchFullText = useCallback(
-    async (articleId: string, expectedContentRevision: number): Promise<FullTextFetchResult> => {
-      const result = await platform.fetchArticleFullText(articleId, expectedContentRevision);
-      return applyFullTextFetchResult(articleId, result, true);
-    },
-    [applyFullTextFetchResult]
+    (id: string, rev: number) => requestFullText(id, rev, false),
+    [requestFullText]
   );
-
   const handleFetchFullTextAuto = useCallback(
-    async (articleId: string, expectedContentRevision: number): Promise<FullTextFetchResult> => {
-      const result = await platform.fetchArticleFullTextAuto(articleId, expectedContentRevision);
-      return applyFullTextFetchResult(articleId, result, false);
-    },
-    [applyFullTextFetchResult]
+    (id: string, rev: number) => requestFullText(id, rev, true),
+    [requestFullText]
   );
 
   const handleSelectFeedScope = useCallback((scope: FeedScope) => {
@@ -1377,19 +1998,31 @@ export function App() {
       {!focusMode && (
         <Sidebar
           active={nav}
-          onSelect={(section) => setNav(section)}
+          onSelect={(section) => {
+            if (readerState) retainDrafts(readerState.article.id);
+            setNav(section);
+          }}
           ingestStatus={ingestStatus}
           onOpenQuickClip={() => setShowQuickClip(true)}
           onOpenSettings={() => setShowSettings(true)}
         />
       )}
 
-      {nav === "highlights" ? (
+      {nav === "trash" ? (
+        <TrashView
+          onChanged={() => {
+            void fetchFeeds();
+            setHighlightsRefreshTick((t) => t + 1);
+          }}
+        />
+      ) : nav === "highlights" ? (
         <HighlightsView
+          key={editorEpoch}
+          lockedArticle={lockedArticle}
           refreshTick={highlightsRefreshTick}
           coordinator={highlightCoordinator}
           initialDraft={highlightViewDraft}
-          onDraftChange={setHighlightViewDraft}
+          onDraftChange={takeListDraft}
           externalError={highlightWriteError}
           onDismissExternalError={() => setHighlightWriteError(null)}
           onJumpToArticle={(articleId, pIdx) => {
@@ -1429,7 +2062,7 @@ export function App() {
                 loading={loadingList}
                 hasMore={hasMoreArticles}
                 onSearchChange={setSearch}
-                onSelect={(id) => setSelectedArticleId(id)}
+                onSelect={selectRow}
                 onLoadMore={() => {
                   if (search.trim()) {
                     if (nextOffset !== null) {
@@ -1451,7 +2084,7 @@ export function App() {
               loading={loadingList}
               hasMore={hasMoreArticles}
               onSearchChange={setSearch}
-              onSelect={(id) => setSelectedArticleId(id)}
+              onSelect={selectRow}
               onLoadMore={() => {
                 if (search.trim()) {
                   if (nextOffset !== null) {
@@ -1465,6 +2098,10 @@ export function App() {
           ) : null}
 
           <ReaderView
+            deletionPromptActive={!!decision || previewPending}
+            editingLocked={lockedArticle != null && lockedArticle === readerState?.article.id}
+            key={readerState?.article.trashGeneration}
+            onReaderDraft={readerDraft}
             article={readerState?.article ?? null}
             highlights={readerState?.highlights ?? []}
             savingHighlightIds={savingHighlightIds}
@@ -1491,9 +2128,10 @@ export function App() {
             onApplyPendingFullText={
               selectedArticleId
                 ? () => {
-                    pendingContentUpgradeRef.current = null;
-                    setPendingFullTextArticleId(null);
-                    void loadArticleAndHighlights(selectedArticleId);
+                    void loadArticleAndHighlights(selectedArticleId, 0, {
+                      explicit: true,
+                      target: pendingContentUpgradeRef.current?.contentRevision,
+                    });
                   }
                 : undefined
             }
@@ -1536,6 +2174,114 @@ export function App() {
         </>
       )}
 
+      {decision && (
+        <div
+          className="modal-backdrop"
+          style={{ zIndex: 2100 }}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="modal-card">
+            <p>{decision.text}</p>
+            <button
+              className="btn"
+              autoFocus
+              onClick={() => {
+                decision.resolve("cancel");
+                setDecision(null);
+              }}
+            >
+              取消
+            </button>
+            {decision.draft && (
+              <button
+                className="btn"
+                onClick={() => {
+                  decision.resolve("save");
+                  setDecision(null);
+                }}
+              >
+                保存后移入回收站
+              </button>
+            )}
+            <button
+              className="btn"
+              onClick={() => {
+                decision.resolve(decision.draft ? "discard" : "confirm");
+                setDecision(null);
+              }}
+            >
+              {decision.discard ? "确认放弃" : decision.draft ? "放弃并移入" : "移入回收站"}
+            </button>
+          </div>
+        </div>
+      )}
+      {(trashNotice || undo || held.length > 0) && (
+        <aside className="lifecycle-message" role="status">
+          {trashNotice}
+          {undo && (
+            <>
+              已移入回收站，24 小时内可还原。
+              <button
+                className="btn"
+                onClick={async () => {
+                  try {
+                    await platform.restoreArticle(undo.id, undo.trashGeneration);
+                    setUndo(null);
+                    setSelectedArticleId(undo.id);
+                    void fetchFeeds();
+                    void fetchArticlesRef.current({ preserveSelection: true });
+                  } catch (e) {
+                    setTrashNotice(trashError(e));
+                  }
+                }}
+              >
+                撤销
+              </button>
+            </>
+          )}
+          {held.map((d) => (
+            <label key={d.session}>
+              {d.view === "reader" ? "阅读器" : "高亮列表"}未保存的批注（可复制）
+              <textarea readOnly value={d.text} />
+            </label>
+          ))}
+          <button
+            className="btn"
+            onClick={async () => {
+              if (decision || deleting.current) return;
+              if (
+                held.length &&
+                (await decide("确认已另存或放弃这些未保存的批注？", false, true)) !== "confirm"
+              )
+                return;
+              for (const x of held) {
+                if (drafts.current.get(x.session)?.revision === x.revision) {
+                  drafts.current.delete(x.session);
+                  if (
+                    x.view === "highlights" &&
+                    highlightViewDraftRef.current?.session === x.session
+                  )
+                    takeListDraft(null);
+                }
+              }
+              setHeld((prev) =>
+                prev.filter(
+                  (x) =>
+                    !held.some(
+                      (d) =>
+                        x.session === d.session && x.revision === d.revision && x.text === d.text
+                    )
+                )
+              );
+              setUndo(null);
+              setTrashNotice("");
+            }}
+          >
+            关闭
+          </button>
+        </aside>
+      )}
       {settingsError && (
         <button className="btn" role="alert" style={{position: "fixed", bottom: 20, right: 20, zIndex: 999}}
           onClick={() => setSettingsError(false)}>阅读设置未能同步，已保留上次设置。关闭</button>

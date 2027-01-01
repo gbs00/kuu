@@ -1559,3 +1559,20 @@ body,
     display: none;
   }
 }
+
+.trash-view { flex: 1; min-width: 0; padding: 48px 6%; overflow: auto; color: var(--ink); }
+.trash-line { display: flex; align-items: center; gap: 12px; padding: 14px 0; border-bottom: 1px solid var(--border-subtle); }
+.trash-line > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.trash-view p { margin: 6px 0; color: var(--ink-secondary); font-size: 13px; }
+.lifecycle-message { position: fixed; bottom: 16px; right: 20px; z-index: 2000; max-width: min(480px,90vw); background: var(--bg); color: var(--ink); padding: 14px; border: 1px solid var(--border-subtle); border-radius: 10px; }
+.lifecycle-message textarea { width: 100%; }
+
+.reader-shell { container-type: inline-size; }
+.reader-more { position: relative; }
+.reader-more .more-trigger { display: none; }
+.reader-extra { display: flex; gap: 4px; }
+@container (width < 690px) {
+  .reader-more .more-trigger { display: inline-flex; }
+  .reader-extra:not(.open) { display:none; }
+  .reader-extra { z-index: 5; position: absolute; right: 0; top: 100%; padding: 6px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: var(--shadow); }
+}

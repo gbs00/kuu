@@ -1,3 +1,6 @@
+import type { DeleteDraft } from "../lib/highlightWriteCoordinator";
+import { trimNote } from "../lib/articleDisplay";
+import { ArtifactAction } from "./ArtifactAction";
 import { articleDates, publicSource, markdownQuote } from "../lib/articleDisplay";
 import {
   Archive,
@@ -146,6 +149,15 @@ interface ReaderViewProps {
   deferredClipArticleId?: string | null;
   onOpenDeferredClip?: (articleId: string) => void;
   onDismissDeferredClip?: () => void;
+  onReaderDraft?: (
+    session: string,
+    id: string,
+    text: string | null,
+    baseline: string,
+    revision: number
+  ) => void;
+  editingLocked?: boolean;
+  deletionPromptActive?: boolean;
   onEditingDraftChange?: (editing: boolean) => void;
   onReadingInteractionChange?: (busy: boolean) => void;
   pendingFullTextReady?: boolean;
@@ -163,14 +175,14 @@ interface ReaderViewProps {
   onToggleFocus: () => void;
   onUpdateSettings: (patch: Partial<ReaderSettings>) => void;
   onUpdateArticle: (patch: {
-    status?: "inbox" | "library" | "archive" | "trash";
+    status?: "inbox" | "library" | "archive";
     isStarred?: boolean;
     title?: string;
   }) => Promise<void>;
   onDeleteArticle: () => Promise<void>;
   onCreateHighlight: (input: CreateHighlightInput) => Promise<HighlightItem>;
   onUpdateHighlight: (id: string, patch: { color?: HighlightColor; note?: string }) => Promise<void>;
-  onDeleteHighlight: (id: string) => Promise<boolean>;
+  onDeleteHighlight: (id: string, draft?: DeleteDraft) => Promise<boolean>;
   onFetchFullText?: (
     articleId: string,
     expectedContentRevision: number
@@ -196,7 +208,8 @@ function isSafeHttpExternalUrl(raw: string): boolean {
  * ONLY when the subscribed feed has enabled `fetch_full_text`.
  */
 export function isLikelySummaryOnlyRssArticle(article: ArticleDetail): boolean {
-  if (article.sourceType !== "rss" || article.contentRevision !== 1) return false;
+  if (article.clipFrozenAt != null || article.sourceType !== "rss" || article.contentRevision !== 1)
+    return false;
   if (!isSafeHttpExternalUrl(article.originalUrl)) {
     return false;
   }
@@ -264,6 +277,9 @@ export function ReaderView({
   deferredClipArticleId,
   onOpenDeferredClip,
   onDismissDeferredClip,
+  onReaderDraft,
+  editingLocked,
+  deletionPromptActive,
   onEditingDraftChange,
   onReadingInteractionChange,
   pendingFullTextReady = false,
@@ -309,6 +325,15 @@ export function ReaderView({
   const layoutRafRef = useRef<number | null>(null);
   const hasPopoverRef = useRef(false);
   const currentArticleIdRef = useRef<string | null>(null);
+  const draftSession = useRef("");
+  const draftBaseline = useRef("");
+  const editLock = useRef(editingLocked);
+  editLock.current = editingLocked;
+  const draftHandler = useRef(onReaderDraft);
+  draftHandler.current = onReaderDraft;
+  const articleKey = article ? article.trashGeneration + ":" + article.id : "";
+  const keyRef = useRef(articleKey);
+  keyRef.current = articleKey;
   const editingNoteIdRef = useRef<string | null>(null);
   const onEditingDraftChangeRef = useRef(onEditingDraftChange);
   const onReadingInteractionChangeRef = useRef(onReadingInteractionChange);
@@ -327,6 +352,7 @@ export function ReaderView({
   const tocButtonRef = useRef<HTMLButtonElement | null>(null);
   const tocDrawerRef = useRef<HTMLElement | null>(null);
 
+  const [moreOpen, setMoreOpen] = useState(false);
   const [showTypo, setShowTypo] = useState(false);
   const [showToc, setShowToc] = useState(false);
   const [selectionSnapshot, setSelectionSnapshot] = useState<SelectionSnapshot | null>(null);
@@ -435,36 +461,57 @@ export function ReaderView({
     }
   }, []);
 
-  const openNoteModal = useCallback((highlightId: string, initialText: string) => {
-    if (editingNoteIdRef.current === highlightId) return;
-    if (savingHighlightIdsRef.current?.has(highlightId)) {
-      busyNoticeHighlightIdRef.current = highlightId;
-      setActionError("该高亮正在保存批注，请稍候完成后再编辑。");
-      return;
-    }
-    if (deletingHighlightIdsRef.current?.has(highlightId)) {
-      busyNoticeHighlightIdRef.current = highlightId;
-      setActionError("该高亮正在删除中，无法编辑。");
-      return;
-    }
-    editingNoteIdRef.current = highlightId;
-    editSessionSeqRef.current += 1;
-    saveReqSeqRef.current += 1;
-    draftRevisionRef.current += 1;
-    busyNoticeHighlightIdRef.current = null;
-    setActionError(null);
-    setSavingNote(false);
-    clearProseSelection();
-    setClickedToolbar(null);
-    setEditingNoteId(highlightId);
-    setDraftNoteText(initialText);
-  }, [clearProseSelection]);
+  const openNoteModal = useCallback(
+    (highlightId: string, initialText: string) => {
+      if (editLock.current || editingNoteIdRef.current === highlightId) return;
+      if (savingHighlightIdsRef.current?.has(highlightId)) {
+        busyNoticeHighlightIdRef.current = highlightId;
+        setActionError("该高亮正在保存批注，请稍候完成后再编辑。");
+        return;
+      }
+      if (deletingHighlightIdsRef.current?.has(highlightId)) {
+        busyNoticeHighlightIdRef.current = highlightId;
+        setActionError("该高亮正在删除中，无法编辑。");
+        return;
+      }
+      onEditingDraftChangeRef.current?.(true);
+      editingNoteIdRef.current = highlightId;
+      editSessionSeqRef.current += 1;
+      saveReqSeqRef.current += 1;
+      draftRevisionRef.current += 1;
+      busyNoticeHighlightIdRef.current = null;
+      setActionError(null);
+      setSavingNote(false);
+      clearProseSelection();
+      setClickedToolbar(null);
+      setEditingNoteId(highlightId);
+      draftSession.current = crypto.randomUUID();
+      draftBaseline.current = initialText;
+      draftHandler.current?.(
+        draftSession.current,
+        highlightId,
+        initialText,
+        initialText,
+        draftRevisionRef.current
+      );
+      setDraftNoteText(initialText);
+    },
+    [clearProseSelection]
+  );
 
   // Pure side-effect ordering: never mutate refs or invoke nested setState inside a state updater
   const closeNoteModal = useCallback((onlyIfId?: string) => {
+    if (editLock.current) return;
     const currentId = editingNoteIdRef.current;
-    if (currentId === null) return;
+    if (currentId === null || (!onlyIfId && deletingHighlightIdsRef.current?.has(currentId))) return;
     if (onlyIfId !== undefined && currentId !== onlyIfId) return;
+    draftHandler.current?.(
+      draftSession.current,
+      currentId,
+      null,
+      draftBaseline.current,
+      draftRevisionRef.current
+    );
     editingNoteIdRef.current = null;
     editSessionSeqRef.current += 1;
     saveReqSeqRef.current += 1;
@@ -521,7 +568,7 @@ export function ReaderView({
     setLightboxSrc(null);
     setActionError(null);
     setNeedsContentSync(false);
-    setFetchingFullText(article ? inFlightFullTextIdsRef.current.has(article.id) : false);
+    setFetchingFullText(article ? inFlightFullTextIdsRef.current.has(articleKey) : false);
     setFullTextNotice(null);
     cardHeightMapRef.current.clear();
 
@@ -564,7 +611,7 @@ export function ReaderView({
   // Dismiss popovers/modals cleanly on Escape
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.defaultPrevented || deletionPromptActive) return;
       if (lightboxSrc) {
         setLightboxSrc(null);
       } else if (editingNoteId) {
@@ -586,7 +633,7 @@ export function ReaderView({
       window.removeEventListener("mouseup", onWindowMouseUp);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [lightboxSrc, editingNoteId, clickedToolbar, selectionSnapshot, closeNoteModal, clearProseSelection]);
+  }, [deletionPromptActive, lightboxSrc, editingNoteId, clickedToolbar, selectionSnapshot, closeNoteModal, clearProseSelection]);
 
   useEffect(() => {
     if (!benchmarkBridgeRef) return;
@@ -711,10 +758,10 @@ export function ReaderView({
     if (!article || !onFetchFullTextAuto) return;
     if (ownHighlights.length > 0) return;
     if (!isLikelySummaryOnlyRssArticle(article)) return;
-    const attemptKey = `${article.id}:${article.contentRevision}`;
+    const attemptKey = `${articleKey}:${article.contentRevision}`;
     if (
       autoFullTextAttemptedRef.current.has(attemptKey) ||
-      inFlightFullTextIdsRef.current.has(article.id)
+      inFlightFullTextIdsRef.current.has(articleKey)
     ) {
       return;
     }
@@ -726,12 +773,12 @@ export function ReaderView({
 
     const capturedArticleId = article.id;
     const capturedRevision = article.contentRevision;
-    inFlightFullTextIdsRef.current.add(capturedArticleId);
+    inFlightFullTextIdsRef.current.add(articleKey);
     setFetchingFullText(true);
 
     void onFetchFullTextAuto(capturedArticleId, capturedRevision)
       .then((result) => {
-        if (currentArticleIdRef.current !== capturedArticleId) return;
+        if (keyRef.current !== articleKey) return;
         const deferred =
           hasPopoverRef.current ||
           pointerSelectingRef.current ||
@@ -745,8 +792,8 @@ export function ReaderView({
         // Silent fallback to RSS summary on transient network / 429 failures; manual button stays available.
       })
       .finally(() => {
-        inFlightFullTextIdsRef.current.delete(capturedArticleId);
-        if (currentArticleIdRef.current === capturedArticleId) {
+        inFlightFullTextIdsRef.current.delete(articleKey);
+        if (keyRef.current === articleKey) {
           setFetchingFullText(false);
         }
       });
@@ -754,6 +801,8 @@ export function ReaderView({
     article?.id,
     article?.contentRevision,
     article?.sourceType,
+    article?.clipFrozenAt,
+    article?.trashGeneration,
     article?.wordCount,
     article?.contentMarkdown,
     ownHighlights.length,
@@ -796,17 +845,21 @@ export function ReaderView({
     return () => scroller.removeEventListener("scroll", onScroll);
   }, [article?.id, article?.contentRevision, restoreScrollTop, onScrollTopChange, clearProseSelection]);
 
-  const openHighlightToolbar = useCallback((hit: HighlightItem, clientX: number, clientY: number) => {
-    if (editingNoteIdRef.current !== null) return;
-    const anchorRect = getHighlightAnchorRect(resolvedRef.current, hit.id, clientY) ?? {
-      left: clientX - 40,
-      top: clientY - 10,
-      width: 80,
-      height: 20,
-    };
-    clearProseSelection();
-    setClickedToolbar({ highlightId: hit.id, rect: anchorRect });
-  }, [clearProseSelection]);
+  const openHighlightToolbar = useCallback(
+    (hit: HighlightItem, clientX: number, clientY: number) => {
+      if (editingNoteIdRef.current !== null) return;
+      const anchorRect = getHighlightAnchorRect(resolvedRef.current, hit.id, clientY) ?? {
+        left: clientX - 40,
+        top: clientY - 10,
+        width: 80,
+        height: 20,
+      };
+      clearProseSelection();
+      onReadingInteractionChangeRef.current?.(true);
+      setClickedToolbar({ highlightId: hit.id, rect: anchorRect });
+    },
+    [clearProseSelection]
+  );
 
   const handleOpenCardEditor = useCallback(
     (h: HighlightItem) => {
@@ -944,7 +997,10 @@ export function ReaderView({
         return next;
       });
       try {
-        await onDeleteHighlight(highlightId);
+        const draft = editingNoteIdRef.current === highlightId
+          ? { session: draftSession.current, revision: draftRevisionRef.current, text: draftNoteText }
+          : undefined;
+        if (!(await onDeleteHighlight(highlightId, draft))) throw new Error("NotFound");
         cardHeightMapRef.current.delete(highlightId);
         if (currentArticleIdRef.current !== capturedArticleId) return;
         setClickedToolbar((prev) => (prev?.highlightId === highlightId ? null : prev));
@@ -965,7 +1021,7 @@ export function ReaderView({
         });
       }
     },
-    [onDeleteHighlight, onDismissExternalError, closeNoteModal, clearProseSelection]
+    [onDeleteHighlight, onDismissExternalError, closeNoteModal, clearProseSelection, draftNoteText]
   );
 
   const handleDeleteFromSelectionSafe = useCallback(
@@ -1131,7 +1187,12 @@ export function ReaderView({
   };
 
   const handleFetchFullText = async () => {
-    if (!article || !onFetchFullText || fetchingFullText || inFlightFullTextIdsRef.current.has(article.id)) {
+    if (
+      !article ||
+      !onFetchFullText ||
+      fetchingFullText ||
+      inFlightFullTextIdsRef.current.has(articleKey)
+    ) {
       return;
     }
     if (ownHighlights.length > 0) {
@@ -1140,27 +1201,31 @@ export function ReaderView({
     }
     const capturedArticleId = article.id;
     const capturedRevision = article.contentRevision;
-    inFlightFullTextIdsRef.current.add(capturedArticleId);
+    inFlightFullTextIdsRef.current.add(articleKey);
     setFetchingFullText(true);
     setFullTextNotice(null);
     setActionError(null);
     try {
       const result = await onFetchFullText(capturedArticleId, capturedRevision);
-      if (currentArticleIdRef.current !== capturedArticleId) return;
+      if (keyRef.current !== articleKey) return;
       if (result.upgraded) {
         // The update event may have deferred this revision. Only the body
         // change effect can dismiss the selection and its toolbar.
         setFullTextNotice("已抓取完整正文");
       } else if (result.reason) {
-        setFullTextNotice(result.reason);
+        setFullTextNotice(
+          result.reason === "ArticleFrozen" ? "这篇文章已主动剪存，已保留原文" : result.reason
+        );
       }
     } catch (err) {
-      if (currentArticleIdRef.current !== capturedArticleId) return;
+      if (keyRef.current !== articleKey) return;
       const msg = err instanceof Error ? err.message : String(err);
-      setActionError(`抓取全文失败：${msg}`);
+      setActionError(
+        msg.includes("ArticleFrozen") ? "这篇文章已主动剪存，已保留原文" : `抓取全文失败：${msg}`
+      );
     } finally {
-      inFlightFullTextIdsRef.current.delete(capturedArticleId);
-      if (currentArticleIdRef.current === capturedArticleId) {
+      inFlightFullTextIdsRef.current.delete(articleKey);
+      if (keyRef.current === articleKey) {
         setFetchingFullText(false);
       }
     }
@@ -1261,6 +1326,11 @@ export function ReaderView({
     () => ownHighlights.find((h) => h.id === editingNoteId) ?? null,
     [ownHighlights, editingNoteId]
   );
+
+  // A save before moving to trash can succeed while this editor stays open.
+  useLayoutEffect(() => {
+    if (activeHighlight) draftBaseline.current = activeHighlight.note;
+  }, [activeHighlight]);
 
   const toolbarHighlight = useMemo(
     () =>
@@ -1363,7 +1433,7 @@ export function ReaderView({
     );
   }
 
-  const notedHighlights = ownHighlights.filter((h) => h.note.trim().length > 0);
+  const notedHighlights = ownHighlights.filter((h) => trimNote(h.note).length > 0);
 
   const dates = articleDates(article);
   return (
@@ -1396,7 +1466,7 @@ export function ReaderView({
         <div className="topbar-drag-spacer" data-tauri-drag-region />
 
         <div className="toolbar-group">
-          {article.sourceType === "rss" && onFetchFullText && (
+          {article.sourceType === "rss" && article.clipFrozenAt == null && onFetchFullText && (
             <button
               className="icon-btn"
               disabled={fetchingFullText || ownHighlights.length > 0}
@@ -1454,9 +1524,33 @@ export function ReaderView({
           >
             <Type size={14} />
           </button>
-          <button className="icon-btn" onClick={onDeleteArticle} title="删除文章">
-            <Trash2 size={14} />
-          </button>
+          <div
+            className="reader-more"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setMoreOpen(false);
+            }}
+            onBlur={(e) => {
+              if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setMoreOpen(false);
+            }}
+          >
+            <button
+              className="icon-btn more-trigger"
+              aria-expanded={moreOpen}
+              aria-label="更多操作"
+              onClick={() => setMoreOpen((x) => !x)}
+            >
+              •••
+            </button>
+            <div
+              className={moreOpen ? "reader-extra open" : "reader-extra"}
+              onClick={() => setMoreOpen(false)}
+            >
+              <ArtifactAction key={article.id} article={article} />
+              <button className="icon-btn" onClick={onDeleteArticle} title="移入回收站">
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -2117,9 +2211,17 @@ export function ReaderView({
                 className="text-area"
                 rows={4}
                 placeholder="记录你的思考、问题或双链线索..."
+                readOnly={editingLocked || deletingIds.has(activeHighlight.id) || deletingHighlightIds?.has(activeHighlight.id)}
                 value={draftNoteText}
                 onChange={(e) => {
                   draftRevisionRef.current += 1;
+                  draftHandler.current?.(
+                    draftSession.current,
+                    editingNoteId!,
+                    e.target.value,
+                    draftBaseline.current,
+                    draftRevisionRef.current
+                  );
                   setDraftNoteText(e.target.value);
                 }}
                 autoFocus

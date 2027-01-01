@@ -117,18 +117,20 @@ pub enum MediaJobKind {
 pub struct ImageJob {
     pub article_id: String,
     pub expected_content_revision: i64,
+    pub expected_trash_generation: i64,
     pub urls: Vec<String>,
     pub kind: MediaJobKind,
 }
 
-type InFlightKey = (String, i64, String);
+type InFlightKey = (String, i64, i64, String);
 
 /// Shared URL sanitization, deduplication, and capping for image candidates
 /// (clip cap = 60, RSS cap = 30) so immediate download queues and `article_pending_media`
 /// always operate on the exact same validated URL list.
 pub fn is_kuu_inline_url(raw_url: &str) -> bool {
     let Ok(parsed) = Url::parse(raw_url.trim()) else {
-        return false;
+        // Malformed ports/authorities must not downgrade reserved sources to remote.
+        return raw_url.to_ascii_lowercase().contains(KUU_INLINE_MEDIA_HOST);
     };
     parsed
         .host_str()
@@ -136,18 +138,28 @@ pub fn is_kuu_inline_url(raw_url: &str) -> bool {
             h.trim_end_matches('.')
                 .eq_ignore_ascii_case(KUU_INLINE_MEDIA_HOST)
         })
-        .unwrap_or(false)
+        .unwrap_or_else(|| raw_url.to_ascii_lowercase().contains(KUU_INLINE_MEDIA_HOST))
 }
 
+/// Shared by candidate intake and persisted media verification. Preserve the
+/// original key: URL parsing encodes spaces in legacy paths and queries for
+/// transport only. Reject controls and ambiguous authorities before parsing.
 pub(crate) fn is_remote_image_candidate(raw: &str) -> bool {
-    if raw.is_empty() || raw.len() > MAX_URL_BYTES {
+    if raw.len() > MAX_URL_BYTES || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || rest.starts_with(['/', '\\'])
+    {
         return false;
     }
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
-    matches!(parsed.scheme(), "http" | "https")
-        && !crate::url_norm::is_internal_source(&parsed)
+    !crate::url_norm::is_internal_source(&parsed)
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed.host_str().is_some_and(|host| {
@@ -177,6 +189,7 @@ struct InFlightJobGuard {
     idle_notify: Arc<Notify>,
     article_id: String,
     expected_content_revision: i64,
+    expected_trash_generation: i64,
     remaining_urls: Vec<String>,
 }
 
@@ -186,6 +199,7 @@ impl InFlightJobGuard {
             guard.remove(&(
                 self.article_id.clone(),
                 self.expected_content_revision,
+                self.expected_trash_generation,
                 url.to_string(),
             ));
         }
@@ -199,7 +213,12 @@ impl Drop for InFlightJobGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.in_flight.lock() {
             for url in self.remaining_urls.drain(..) {
-                guard.remove(&(self.article_id.clone(), self.expected_content_revision, url));
+                guard.remove(&(
+                    self.article_id.clone(),
+                    self.expected_content_revision,
+                    self.expected_trash_generation,
+                    url,
+                ));
             }
         }
         if self.active_jobs.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -226,14 +245,15 @@ pub struct MediaCacheQueue {
     idle_notify: Arc<Notify>,
 }
 
-type MediaReady = Arc<dyn Fn(&str) + Send + Sync>;
+type MediaReady = Arc<dyn Fn(&str, i64) + Send + Sync>;
 
 fn media_notifier(app: Option<AppHandle>) -> MediaReady {
-    Arc::new(move |id| {
+    Arc::new(move |id, trash_generation| {
         if let Some(handle) = &app {
             let _ = handle.emit(
                 EVENT_ARTICLE_MEDIA_READY,
                 ArticleEventPayload {
+                    trash_generation,
                     article_id: id.to_owned(),
                 },
             );
@@ -344,6 +364,7 @@ impl MediaCacheQueue {
                 let key = (
                     job.article_id.clone(),
                     job.expected_content_revision,
+                    job.expected_trash_generation,
                     url.clone(),
                 );
                 if set.contains(&key) {
@@ -379,12 +400,14 @@ impl MediaCacheQueue {
             idle_notify: self.idle_notify.clone(),
             article_id: job.article_id.clone(),
             expected_content_revision: job.expected_content_revision,
+            expected_trash_generation: job.expected_trash_generation,
             remaining_urls: newly_reserved.clone(),
         };
         let internal = InternalImageJob {
             job: ImageJob {
                 article_id: job.article_id,
                 expected_content_revision: job.expected_content_revision,
+                expected_trash_generation: job.expected_trash_generation,
                 urls: newly_reserved,
                 kind: job.kind,
             },
@@ -517,6 +540,7 @@ async fn process_image_job(
 ) {
     let media_root = db.media_root().to_path_buf();
     let article_id = internal_job.job.article_id.clone();
+    let generation = internal_job.job.expected_trash_generation;
     let expected_rev = internal_job.job.expected_content_revision;
     let kind = internal_job.job.kind.clone();
     let urls = std::mem::take(&mut internal_job.job.urls);
@@ -528,6 +552,7 @@ async fn process_image_job(
         let now_ms = chrono::Utc::now().timestamp_millis();
         match db
             .check_media_download_eligibility(
+                generation,
                 article_id.clone(),
                 expected_rev,
                 url.clone(),
@@ -559,7 +584,13 @@ async fn process_image_job(
         .await;
         let (error, permanent) = match download_res {
             Ok(cached) => match db
-                .attach_downloaded_media(article_id.clone(), expected_rev, cached, kind.clone())
+                .attach_downloaded_media(
+                    generation,
+                    article_id.clone(),
+                    expected_rev,
+                    cached,
+                    kind.clone(),
+                )
                 .await
             {
                 Ok(true) => {
@@ -573,6 +604,7 @@ async fn process_image_job(
                     internal_job.guard.release_url(&url);
                     continue;
                 }
+                Err(e) if matches!(e.as_str(), "StaleGeneration" | "ArticleUnavailable") => return,
                 Err(e) => (e, false),
             },
             Err(e) => {
@@ -582,6 +614,7 @@ async fn process_image_job(
         };
         if db
             .record_pending_media_failure(
+                generation,
                 article_id.clone(),
                 expected_rev,
                 url.clone(),
@@ -593,14 +626,19 @@ async fn process_image_job(
         {
             // The cover promotion is committed. Do not delay its event behind
             // another download. Retain the final batch refresh as well.
-            notify(&article_id);
+            notify(&article_id, generation);
             cached_any = true;
         }
         internal_job.guard.release_url(&url);
     }
 
-    if cached_any {
-        notify(&article_id);
+    if cached_any
+        && db
+            .require_active(article_id.clone(), generation)
+            .await
+            .is_ok()
+    {
+        notify(&article_id, generation);
     }
 }
 
@@ -1900,7 +1938,7 @@ pub fn generate_synthetic_stress_image(media_root: &Path, idx: usize) -> Result<
 }
 
 #[cfg(target_os = "macos")]
-fn open_cached_file(root: &Path, dir: &str, name: &str) -> std::io::Result<fs::File> {
+pub(crate) fn open_cached_file(root: &Path, dir: &str, name: &str) -> std::io::Result<fs::File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::OpenOptionsExt;
@@ -1932,7 +1970,7 @@ fn open_cached_file(root: &Path, dir: &str, name: &str) -> std::io::Result<fs::F
 }
 
 #[cfg(not(target_os = "macos"))]
-fn open_cached_file(root: &Path, dir: &str, name: &str) -> std::io::Result<fs::File> {
+pub(crate) fn open_cached_file(root: &Path, dir: &str, name: &str) -> std::io::Result<fs::File> {
     // Portable fallback checks static links. Metadata and bytes below always
     // come from the same handle, but only Darwin pins directory components.
     let directory = root.join(dir);
@@ -3288,4 +3326,21 @@ mod tests {
             sanitize_and_store_inline_image(tmp.path(), b"<svg><script>alert(1)</script></svg>");
         assert!(svg_err.is_err());
     }
+}
+
+#[test]
+fn old_media_guard_never_releases_the_restored_key() {
+    let key = |g| ("id".into(), 1, g, "url".into());
+    let pending = Arc::new(Mutex::new(HashSet::from([key(0), key(1)])));
+    let guard = InFlightJobGuard {
+        in_flight: pending.clone(),
+        active_jobs: Arc::new(AtomicUsize::new(1)),
+        idle_notify: Arc::new(Notify::new()),
+        article_id: "id".into(),
+        expected_content_revision: 1,
+        expected_trash_generation: 0,
+        remaining_urls: vec!["url".into()],
+    };
+    drop(guard);
+    assert_eq!(*pending.lock().unwrap(), HashSet::from([key(1)]));
 }

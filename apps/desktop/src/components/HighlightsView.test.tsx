@@ -25,6 +25,7 @@ class MockResizeObserver {
 
 function makeHighlight(id: string, color: HighlightItem["color"], note = ""): HighlightItem {
   return {
+    trashGeneration: "0",
     id,
     articleId: "art-1",
     articleTitle: "测试文章",
@@ -247,7 +248,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     act(() => {
       saveBtn.click();
     });
-    expect(updateSpy).toHaveBeenCalledWith({ id: "hl-search-1", note: "第一版" });
+    expect(updateSpy).toHaveBeenCalledWith({ id: "hl-search-1", note: "第一版" }, "0");
 
     // Continue typing while first save is in flight
     act(() => {
@@ -278,7 +279,10 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       saveResolvers[1]();
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(updateSpy).toHaveBeenLastCalledWith({ id: "hl-search-1", note: "第一版，补充KEY内容" });
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      { id: "hl-search-1", note: "第一版，补充KEY内容" },
+      "0"
+    );
     expect(container.querySelector("textarea")).toBeNull();
     expect(container.textContent).toContain("第一版，补充KEY内容");
   });
@@ -399,10 +403,13 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       saveResolvers[1]();
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(updateSpy).toHaveBeenLastCalledWith({
-      id: "hl-race-card",
-      note: "第一版，补充KEY内容",
-    });
+    expect(updateSpy).toHaveBeenLastCalledWith(
+      {
+        id: "hl-race-card",
+        note: "第一版，补充KEY内容",
+      },
+      "0"
+    );
     expect(container.querySelector("textarea")).toBeNull();
     expect(searchResolvers.length).toBe(1);
 
@@ -527,10 +534,13 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       saveBtn.click();
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(updateSpy).toHaveBeenCalledWith({
-      id: "hl-100",
-      note: "跨150条虚拟列表保护草稿",
-    });
+    expect(updateSpy).toHaveBeenCalledWith(
+      {
+        id: "hl-100",
+        note: "跨150条虚拟列表保护草稿",
+      },
+      "0"
+    );
     expect(container.querySelector("textarea")).toBeNull();
   });
 
@@ -802,10 +812,13 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       saveBtn.click();
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(updateSpy).toHaveBeenCalledWith({
-      id: "hl-nav-1",
-      note: "核对原文前写的未保存草稿",
-    });
+    expect(updateSpy).toHaveBeenCalledWith(
+      {
+        id: "hl-nav-1",
+        note: "核对原文前写的未保存草稿",
+      },
+      "0"
+    );
     expect(container.querySelector("textarea")).toBeNull();
   });
 
@@ -1420,6 +1433,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       endOffset: 12,
     });
     const article: ArticleDetail = {
+      trashGeneration: "0",
       id: "art-1",
       canonicalUrl: "https://kuu.local/art-1",
       originalUrl: "https://kuu.local/art-1",
@@ -1504,12 +1518,6 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
               if (!prev || prev.highlight.id !== ev.id) return prev;
               if (ev.source === "reader") {
                 if (ev.submittedNote === undefined) return { ...prev, highlight: ev.item };
-                if (
-                  ev.draftRevisionAtSubmit !== undefined &&
-                  prev.revision === ev.draftRevisionAtSubmit
-                ) {
-                  return null;
-                }
                 return { ...prev, highlight: ev.item };
               }
               return prev.draftNote === ev.submittedNote ? null : { ...prev, highlight: ev.item };
@@ -1550,6 +1558,8 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
             onUpdateHighlight={async (id, patch) => {
               const cur = draftRef.current;
               await coord.updateHighlight({ id, ...patch }, "reader", {
+                generation: "0",
+                articleId: "art-1",
                 draftRevisionAtSubmit: cur && cur.highlight.id === id ? cur.revision : undefined,
               });
             }}
@@ -1592,7 +1602,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       const readerTa = container.querySelector(".modal-card textarea") as HTMLTextAreaElement;
       expect(readerTa).not.toBeNull();
       act(() => {
-        taSetter.call(readerTa, "阅读器批注 B");
+        taSetter.call(readerTa, "  阅读器批注 B  ");
         readerTa.dispatchEvent(new Event("input", { bubbles: true }));
       });
       const readerSaveBtn = Array.from(container.querySelectorAll(".modal-card button")).find((b) =>
@@ -1628,18 +1638,14 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       });
       expect(restoredTa.value).toBe("草稿 A");
 
-      // T6: Reader save settles -> clears matched old draft revision cleanly and displays "阅读器批注 B"
+      // A Reader save only advances the persisted baseline in the other view.
       await act(async () => {
         saveResolvers[0]();
         await new Promise((r) => setTimeout(r, 20));
       });
-      expect(container.querySelector("textarea")).toBeNull();
-      expect(container.textContent).toContain("阅读器批注 B");
-
-      // Additional revision-guard check: an older reader save with stale draftRevisionAtSubmit NEVER wipes a newer draft!
-      act(() => {
-        (Array.from(container.querySelectorAll("button")).find((b) => b.textContent === "编辑批注") as HTMLButtonElement).click();
-      });
+      expect(container.querySelector("textarea")?.value).toBe("草稿 A");
+      expect(container.querySelector("textarea")?.readOnly).toBe(false);
+      expect(storedNote).toBe("阅读器批注 B");
       const taNew = container.querySelector("textarea") as HTMLTextAreaElement;
       const staleRev = exposedCoord.nextDraftRevision() - 1;
       act(() => {
@@ -1651,7 +1657,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
         const staleReaderSave = exposedCoord.updateHighlight(
           { id: "hl-dual-1", note: "迟到的阅读器保存" },
           "reader",
-          { draftRevisionAtSubmit: staleRev }
+          { generation: "0", articleId: "art-1", draftRevisionAtSubmit: staleRev }
         );
         saveResolvers[1]();
         await staleReaderSave;
@@ -1767,7 +1773,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     // Parent deletes article "art-1" and broadcasts via coordinator
     articleDeleted = true;
     await act(async () => {
-      coord.notifyArticleDeleted("art-1");
+      coord.notifyArticleDeleted("art-1", hArt1.trashGeneration);
       await new Promise((r) => setTimeout(r, 20));
     });
 

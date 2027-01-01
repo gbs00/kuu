@@ -7,10 +7,18 @@ import {
   Rss,
   Settings,
   Star,
+  Trash2,
 } from "lucide-react";
 import type { IngestServerStatus } from "@kuu/shared";
 
-export type NavSection = "inbox" | "library" | "starred" | "archive" | "feeds" | "highlights";
+export type NavSection =
+  | "inbox"
+  | "library"
+  | "starred"
+  | "archive"
+  | "feeds"
+  | "highlights"
+  | "trash";
 
 interface SidebarProps {
   active: NavSection;
@@ -100,6 +108,13 @@ export function Sidebar({
         <button className="nav-item" onClick={onOpenQuickClip}>
           <Plus size={15} />
           <span>手动剪存</span>
+        </button>
+        <button
+          className={active === "trash" ? "nav-item active" : "nav-item"}
+          onClick={() => onSelect("trash")}
+        >
+          <Trash2 size={15} />
+          <span>回收站</span>
         </button>
         <button className="nav-item" onClick={onOpenSettings}>
           <Settings size={15} />

@@ -1,3 +1,4 @@
+import { trimNote } from "./articleDisplay";
 import type { HighlightColor, HighlightItem } from "@kuu/shared";
 
 export interface ResolvedHighlight {
@@ -670,7 +671,7 @@ export function computeMarginNotePositions(
   const railTop = marginRail.getBoundingClientRect().top;
 
   const rawItems = resolved
-    .filter((entry) => entry.highlight.note.trim().length > 0)
+    .filter((entry) => trimNote(entry.highlight.note).length > 0)
     .map((entry) => {
       const rect = entry.range.getBoundingClientRect();
       // Exact subpixel delta relative to margin-rail containing block (no 44px stage padding drift!)
