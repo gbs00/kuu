@@ -82,7 +82,6 @@ export function HighlightsView({
   const [totalCount, setTotalCount] = useState(0);
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [elapsedMs, setElapsedMs] = useState(0);
   const [search, setSearch] = useState("");
   const [color, setColor] = useState<HighlightColor | "all">("all");
   // Pinned non-virtualized active editor state so virtual scroll & filter/search refreshes
@@ -150,7 +149,6 @@ export function HighlightsView({
         setItems(nextItems);
         setTotalCount(res.totalCount);
         setHasMore(res.hasMore);
-        setElapsedMs(res.elapsedMs);
         initialLoadedRef.current = true;
       } catch (err) {
         console.error("[kuu] listHighlights failed:", err);
@@ -550,8 +548,7 @@ export function HighlightsView({
               pointerEvents: "none",
             }}
           >
-            共 {totalCount.toLocaleString()} 条独立标注（已加载 {items.length.toLocaleString()} 条）·
-            查询耗时 {elapsedMs.toFixed(1)} ms
+            共 {totalCount.toLocaleString()} 条独立标注（已加载 {items.length.toLocaleString()} 条）
           </div>
         </div>
 

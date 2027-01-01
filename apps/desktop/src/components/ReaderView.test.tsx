@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -94,9 +94,17 @@ function selectTextInBlock(el: Element, start: number, end: number) {
 describe("ReaderView async highlight & selection invariants", () => {
   let container: HTMLDivElement;
   let root: Root;
+  let layers: Map<string, Set<Range>>;
   let origRangeGetBoundingClientRect: typeof Range.prototype.getBoundingClientRect | undefined;
 
   beforeEach(() => {
+    layers = new Map();
+    vi.stubGlobal("CSS", { highlights: layers });
+    vi.stubGlobal("Highlight", class extends Set<Range> {
+      constructor(...ranges: Range[]) {
+        super(ranges);
+      }
+    });
     (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
       true;
     (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = MockResizeObserver;
@@ -123,6 +131,7 @@ describe("ReaderView async highlight & selection invariants", () => {
       root.unmount();
     });
     container.remove();
+    vi.unstubAllGlobals();
     window.getSelection()?.removeAllRanges();
     if (origRangeGetBoundingClientRect) {
       Range.prototype.getBoundingClientRect = origRangeGetBoundingClientRect;
@@ -130,6 +139,295 @@ describe("ReaderView async highlight & selection invariants", () => {
       delete (Range.prototype as unknown as { getBoundingClientRect?: unknown })
         .getBoundingClientRect;
     }
+  });
+
+  describe("temporary highlight overlay", () => {
+    beforeEach(() => {
+      vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+        cb(performance.now());
+        return 1;
+      });
+      const original = Object.getOwnPropertyDescriptor(Range.prototype, "getClientRects");
+      Object.defineProperty(Range.prototype, "getClientRects", {
+        configurable: true,
+        value(this: Range) {
+          return [this.getBoundingClientRect()];
+        },
+      });
+      return () => {
+        if (original) Object.defineProperty(Range.prototype, "getClientRects", original);
+        else Reflect.deleteProperty(Range.prototype, "getClientRects");
+      };
+    });
+
+    function renderReader(
+      initial: HighlightItem[] = [],
+      hooks: { beforeUpdate?: () => Promise<void>; beforeCreate?: () => Promise<void> } = {}
+    ) {
+      const article = makeArticle();
+      function Reader() {
+        const [highlights, setHighlights] = useState(initial);
+        return (
+          <ReaderView
+            article={article}
+            highlights={highlights}
+            settings={DEFAULT_READER_SETTINGS}
+            focusMode={false}
+            jumpTarget={null}
+            restoreScrollTop={null}
+            onConsumeRestoreScroll={() => {}}
+            onClearJump={() => {}}
+            onToggleFocus={() => {}}
+            onUpdateSettings={() => {}}
+            onUpdateArticle={async () => {}}
+            onDeleteArticle={async () => {}}
+            onCreateHighlight={async (input) => {
+              await hooks.beforeCreate?.();
+              const created = makeHighlight({ ...input, id: "hl-created" });
+              setHighlights((items) => [...items, created]);
+              return created;
+            }}
+            onUpdateHighlight={async (id, patch) => {
+              await hooks.beforeUpdate?.();
+              setHighlights((items) => items.map((h) => (h.id === id ? { ...h, ...patch } : h)));
+            }}
+            onDeleteHighlight={async (id) => {
+              setHighlights((items) => items.filter((h) => h.id !== id));
+              return true;
+            }}
+          />
+        );
+      }
+      act(() => root.render(<Reader />));
+      return container.querySelector('[data-p-idx="0"]')!;
+    }
+
+    function selectQuote(p: Element, start = 5, end = 12) {
+      selectTextInBlock(p, start, end);
+      expect(window.getSelection()?.isCollapsed).toBe(false);
+      act(() => {
+        p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+      });
+    }
+
+    function clickHighlight(p: Element) {
+      act(() => {
+        p.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 110, clientY: 130 }));
+      });
+      expect(container.querySelector(".selection-popover")).not.toBeNull();
+      expect(layers.has("kuu-hl-active")).toBe(true);
+    }
+
+    function expectFinalState(color: HighlightItem["color"]) {
+      expect(layers.has(`kuu-hl-${color}`)).toBe(true);
+      expect(layers.has("kuu-hl-active")).toBe(false);
+      expect(container.querySelector(".selection-popover, .modal-card, .margin-card.active")).toBeNull();
+      // Focusing the note textarea can leave a collapsed caret after dismissal.
+      expect(window.getSelection()?.isCollapsed).toBe(true);
+    }
+
+    function layerQuotes(name: string) {
+      return Array.from(layers.get(`kuu-hl-${name}`) ?? [], (range) => range.toString());
+    }
+
+    it.each(["scroll", "Escape"])("clears a real prose range on %s", (action) => {
+      selectQuote(renderReader([makeHighlight({})]));
+      expect(container.querySelector(".selection-popover")).not.toBeNull();
+      act(() => {
+        if (action === "scroll") {
+          container.querySelector(".reader-scroll-container")!.dispatchEvent(new Event("scroll"));
+        } else {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        }
+      });
+      expectFinalState("amber");
+      expect(window.getSelection()?.rangeCount).toBe(0);
+    });
+
+    it("clears native selection on right-click takeover and moves the exact quote to its new layer", async () => {
+      const p = renderReader([makeHighlight({})]);
+      selectQuote(p, 0, 5);
+      act(() => {
+        p.dispatchEvent(new MouseEvent("contextmenu", {
+          bubbles: true, button: 2, clientX: 110, clientY: 130,
+        }));
+      });
+      expect(window.getSelection()?.rangeCount).toBe(0);
+      expect(layerQuotes("active")).toEqual(["本地优先阅读器"]);
+      expect(layerQuotes("amber")).toEqual(["本地优先阅读器"]);
+      // A native range can reappear without mouseup while the toolbar is still open.
+      selectTextInBlock(p, 5, 12);
+      await act(async () => container.querySelector<HTMLButtonElement>(".swatch-sky")!.click());
+      expectFinalState("sky");
+      expect(window.getSelection()?.rangeCount).toBe(0);
+      expect(layerQuotes("amber")).toEqual([]);
+      expect(layerQuotes("sky")).toEqual(["本地优先阅读器"]);
+    });
+
+    it("dismisses the selection popover on card edit and preserves the textarea selection", async () => {
+      selectQuote(renderReader([makeHighlight({ note: "已有批注" })]), 0, 5);
+      act(() => container.querySelector<HTMLElement>(".margin-card")!.click());
+      expect(container.querySelector(".selection-popover")).toBeNull();
+      expect(window.getSelection()?.isCollapsed).toBe(true);
+      const textarea = container.querySelector("textarea")!;
+      textarea.setSelectionRange(1, 3);
+      await act(async () => {
+        container.querySelector(".reader-scroll-container")!.dispatchEvent(new Event("scroll"));
+        container.querySelector<HTMLButtonElement>(".modal-card .swatch-sky")!.click();
+      });
+      expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([1, 3]);
+      expect(layerQuotes("active")).toEqual(["本地优先阅读器"]);
+      expect(container.querySelector("textarea")).toBe(textarea);
+    });
+
+    it("leaves a non-collapsed range outside the prose untouched on dismissal", () => {
+      selectQuote(renderReader([makeHighlight({ note: "已有批注" })]));
+      selectTextInBlock(container.querySelector(".margin-card-note")!, 0, 2);
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      });
+      expect(container.querySelector(".selection-popover")).toBeNull();
+      expect(window.getSelection()?.toString()).toBe("已有");
+    });
+
+    it("retains the original color and toolbar on a failed recolor and allows retry", async () => {
+      const beforeUpdate = vi.fn<() => Promise<void>>()
+        .mockRejectedValueOnce(new Error("保存失败"))
+        .mockResolvedValueOnce(undefined);
+      clickHighlight(renderReader([makeHighlight({})], { beforeUpdate }));
+      const swatch = container.querySelector<HTMLButtonElement>(".selection-popover .swatch-sky")!;
+      await act(async () => swatch.click());
+      expect(layerQuotes("amber")).toEqual(["本地优先阅读器"]);
+      expect(layerQuotes("sky")).toEqual([]);
+      expect(layerQuotes("active")).toEqual(["本地优先阅读器"]);
+      expect(container.querySelector(".selection-popover .swatch-sky")).toBe(swatch);
+      await act(async () => swatch.click());
+      expectFinalState("sky");
+    });
+
+    it.each(["editor", "toolbar", "selection"])("clears the highlight after deletion via %s", async (source) => {
+      const p = renderReader([makeHighlight({ note: "已有批注" })]);
+      if (source === "editor") {
+        act(() => container.querySelector<HTMLElement>(".margin-card")!.click());
+      } else if (source === "toolbar") {
+        clickHighlight(p);
+      } else {
+        selectQuote(p);
+      }
+      expect(layers.has("kuu-hl-active")).toBe(source !== "selection");
+      const selector = source === "editor" ? ".modal-card button" : ".selection-popover button";
+      const remove = Array.from(container.querySelectorAll<HTMLButtonElement>(selector))
+        .find((button) => button.textContent?.includes("删除"))!;
+      await act(async () => remove.click());
+      expect(layers.has("kuu-hl-active")).toBe(false);
+      expect(layers.has("kuu-hl-amber")).toBe(false);
+      expect(container.querySelector(".selection-popover, .modal-card, .margin-card")).toBeNull();
+      expect(window.getSelection()?.isCollapsed).toBe(true);
+    });
+
+    it.each(["selection", "toolbar"])("does not let a late note creation replace a newer %s", async (next) => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const p = renderReader([makeHighlight({})], { beforeCreate: () => pending });
+      selectQuote(p, 0, 5);
+      act(() => container.querySelector<HTMLButtonElement>('[title="高亮并写批注"]')!.click());
+      if (next === "selection") {
+        selectQuote(p, 12, 16);
+      } else {
+        window.getSelection()!.removeAllRanges();
+        clickHighlight(p);
+      }
+      await act(async () => finish());
+      expect(layerQuotes("amber")).toContain("第一句包含");
+      expect(container.querySelector(".modal-card")).toBeNull();
+      expect(container.querySelectorAll(".selection-popover")).toHaveLength(1);
+      if (next === "selection") {
+        expect(window.getSelection()?.toString()).toBe(p.textContent!.slice(12, 16));
+        expect(container.querySelector('[title="高亮并写批注"]')).not.toBeNull();
+        expect(layers.has("kuu-hl-active")).toBe(false);
+      } else {
+        expect(layerQuotes("active")).toEqual(["本地优先阅读器"]);
+        expect(container.querySelector('[title="切换颜色 (sky)"]')).not.toBeNull();
+      }
+    });
+
+    it("shows the chosen color immediately after quick highlight and overlap recoloring", async () => {
+      const p = renderReader();
+      for (const color of ["sage", "sky"] as const) {
+        selectQuote(p);
+        const swatch = container.querySelector<HTMLButtonElement>(`.swatch-${color}`)!;
+        await act(async () => swatch.click());
+        expectFinalState(color);
+        expect(window.getSelection()?.rangeCount).toBe(0);
+      }
+    });
+
+    it("saves a selection note and immediately shows the final highlight and inactive card", async () => {
+      selectQuote(renderReader());
+      const addNote = container.querySelector<HTMLButtonElement>('[title="高亮并写批注"]')!;
+      await act(async () => addNote.click());
+      act(() => {
+        container.querySelector(".reader-scroll-container")!.dispatchEvent(new Event("scroll"));
+      });
+      expect(layers.has("kuu-hl-active")).toBe(true);
+      const textarea = container.querySelector("textarea")!;
+      act(() => {
+        const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+        setValue.call(textarea, "想法");
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => container.querySelector<HTMLButtonElement>(".modal-card .primary")!.click());
+      expect(container.querySelector(".margin-card-note")?.textContent).toBe("想法");
+      expectFinalState("amber");
+    });
+
+    it.each(["cancel", "Escape", "X", "backdrop"])("clears the note overlay on %s", (action) => {
+      renderReader([makeHighlight({ note: "已有批注" })]);
+      act(() => container.querySelector<HTMLElement>(".margin-card")!.click());
+      expect(layers.has("kuu-hl-active")).toBe(true);
+      expect(container.querySelector(".margin-card.active")).not.toBeNull();
+      act(() => {
+        if (action === "Escape") window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        else if (action === "cancel") {
+          const buttons = container.querySelectorAll<HTMLButtonElement>(".modal-card button");
+          Array.from(buttons).find((b) => b.textContent === "取消")!.click();
+        } else {
+          const selector = action === "X" ? ".modal-header button" : ".modal-backdrop";
+          container.querySelector<HTMLElement>(selector)!.click();
+        }
+      });
+      expectFinalState("amber");
+    });
+
+    it.each(["color", "scroll", "copy"])("dismisses the clicked toolbar and overlay on %s", async (action) => {
+      clickHighlight(renderReader([makeHighlight({ note: "已有批注" })]));
+      await act(async () => {
+        if (action === "scroll") {
+          container.querySelector(".reader-scroll-container")!.dispatchEvent(new Event("scroll"));
+        } else {
+          const selector = action === "copy" ? '[title="复制 Markdown 引用"]' : ".swatch-sky";
+          container.querySelector<HTMLButtonElement>(selector)!.click();
+        }
+      });
+      expectFinalState(action === "color" ? "sky" : "amber");
+    });
+
+    it("does not dismiss a reopened toolbar when an earlier color update completes", async () => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const p = renderReader([makeHighlight({})], { beforeUpdate: () => pending });
+      clickHighlight(p);
+      act(() => container.querySelector<HTMLButtonElement>(".swatch-sky")!.click());
+      clickHighlight(p);
+      await act(async () => finish());
+      expect(layers.has("kuu-hl-sky")).toBe(true);
+      expect(layers.has("kuu-hl-active")).toBe(true);
+      expect(container.querySelector(".selection-popover")).not.toBeNull();
+    });
   });
 
   it("re-evaluates selection overlap from 1 -> 2 when a second highlight arrives so ambiguous delete is never offered", () => {
@@ -194,7 +492,7 @@ describe("ReaderView async highlight & selection invariants", () => {
     expect(onDelete).not.toHaveBeenCalled();
   });
 
-  it("never overwrites user's active annotation draft when an earlier createHighlight-with-note resolves late", async () => {
+  it.each(["quick", "with note"])("preserves a newer editor when highlight creation resolves late (%s)", async (mode) => {
     const article = makeArticle("art-1");
     const existingWithNote = makeHighlight({
       id: "hl-existing",
@@ -248,11 +546,10 @@ describe("ReaderView async highlight & selection invariants", () => {
         p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
       });
 
-      // Click "批注" in selection popover (starts slow async createHighlight with openNoteEditor=true)
-      const noteBtn = container.querySelector('button[title="高亮并写批注"]') as HTMLButtonElement;
-      expect(noteBtn).not.toBeNull();
+      const selector = mode === "quick" ? ".swatch-sky" : 'button[title="高亮并写批注"]';
+      const createBtn = container.querySelector<HTMLButtonElement>(selector)!;
       act(() => {
-        noteBtn.click();
+        createBtn.click();
       });
       expect(onCreateHighlight).toHaveBeenCalledTimes(1);
 
@@ -296,6 +593,8 @@ describe("ReaderView async highlight & selection invariants", () => {
       const textareaAfter = container.querySelector(".modal-card textarea") as HTMLTextAreaElement;
       expect(textareaAfter).not.toBeNull();
       expect(textareaAfter.value).toBe("用户正在输入的重要草稿");
+      expect(layers.has("kuu-hl-active")).toBe(true);
+      expect(container.querySelector(".margin-card.active")).not.toBeNull();
     } finally {
       window.requestAnimationFrame = origRaf;
     }
@@ -388,6 +687,8 @@ describe("ReaderView async highlight & selection invariants", () => {
       const textareaAfter = container.querySelector(".modal-card textarea") as HTMLTextAreaElement;
       expect(textareaAfter).not.toBeNull();
       expect(textareaAfter.value).toBe("第一版，补充内容");
+      expect(layers.has("kuu-hl-active")).toBe(true);
+      expect(container.querySelector(".margin-card.active")).not.toBeNull();
     } finally {
       window.requestAnimationFrame = origRaf;
     }
@@ -1348,8 +1649,19 @@ describe("ReaderView async highlight & selection invariants", () => {
     expect(textarea).not.toBeNull();
     expect(textarea.value).toBe("原有思考");
 
-    // Multi legacy overlap -> creation swatches & note button are hidden
+    // An open editor owns the interaction, even if a background mouseup reaches the prose.
     renderWith([h1, h2]);
+    selectTextInBlock(p, 5, 12);
+    act(() => {
+      p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+    });
+    expect(container.querySelector(".selection-popover")).toBeNull();
+    expect(container.querySelector(".modal-card textarea")).toBe(textarea);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    });
+
+    // Multi legacy overlap -> creation swatches & note button are hidden
     selectTextInBlock(p, 5, 12);
     act(() => {
       p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));

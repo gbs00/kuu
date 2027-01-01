@@ -1,7 +1,6 @@
 import {
   Archive,
   BookOpen,
-  Gauge,
   Highlighter,
   Inbox,
   Plus,
@@ -18,7 +17,6 @@ interface SidebarProps {
   onSelect: (section: NavSection) => void;
   ingestStatus: IngestServerStatus | null;
   onOpenQuickClip: () => void;
-  onOpenStressBench: () => void;
   onOpenSettings: () => void;
 }
 
@@ -27,7 +25,6 @@ export function Sidebar({
   onSelect,
   ingestStatus,
   onOpenQuickClip,
-  onOpenStressBench,
   onOpenSettings,
 }: SidebarProps) {
   return (
@@ -103,10 +100,6 @@ export function Sidebar({
         <button className="nav-item" onClick={onOpenQuickClip}>
           <Plus size={15} />
           <span>手动剪存</span>
-        </button>
-        <button className="nav-item" onClick={onOpenStressBench}>
-          <Gauge size={15} />
-          <span>性能压测</span>
         </button>
         <button className="nav-item" onClick={onOpenSettings}>
           <Settings size={15} />

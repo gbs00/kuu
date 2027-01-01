@@ -75,6 +75,26 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     vi.restoreAllMocks();
   });
 
+  it("shows total and loaded annotation counts without query timing", async () => {
+    vi.spyOn(platform, "listHighlights").mockResolvedValue({
+      items: [makeHighlight("hl-1", "amber")],
+      totalCount: 1,
+      hasMore: false,
+      elapsedMs: 12.3,
+    });
+    act(() => {
+      root.render(
+        <HighlightsView refreshTick={0} onJumpToArticle={vi.fn()} onHighlightDeleted={vi.fn()} />
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 0));
+    });
+    const header = container.querySelector(".highlights-header")!;
+    expect(header.querySelector("h2 + div")?.textContent).toBe("共 1 条独立标注（已加载 1 条）");
+    expect(header.textContent).not.toMatch(/耗时|ms/i);
+  });
+
   it("resyncs newly selected filter list when an earlier in-flight delete resolves after switching filters (T1->T5)", async () => {
     const hAmber = makeHighlight("hl-amber", "amber", "暖黄批注");
     const hSage = makeHighlight("hl-sage", "sage", "竹绿批注");
@@ -1585,6 +1605,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       act(() => {
         readerCancelBtn.click();
       });
+      expect(container.querySelector(".modal-card, .margin-card.active")).toBeNull();
       await act(async () => {
         (container.querySelector('[data-testid="go-highlights"]') as HTMLButtonElement).click();
       });
@@ -1622,12 +1643,12 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
         taNew.dispatchEvent(new Event("input", { bubbles: true }));
       });
       // Fire a reader save carrying an older draftRevisionAtSubmit -> MUST NOT clear "更新后的草稿 A++"
-      const staleReaderSave = exposedCoord.updateHighlight(
-        { id: "hl-dual-1", note: "迟到的阅读器保存" },
-        "reader",
-        { draftRevisionAtSubmit: staleRev }
-      );
       await act(async () => {
+        const staleReaderSave = exposedCoord.updateHighlight(
+          { id: "hl-dual-1", note: "迟到的阅读器保存" },
+          "reader",
+          { draftRevisionAtSubmit: staleRev }
+        );
         saveResolvers[1]();
         await staleReaderSave;
         await new Promise((r) => setTimeout(r, 20));

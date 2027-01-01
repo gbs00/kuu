@@ -34,14 +34,9 @@ import {
 } from "./components/FeedsPane";
 import { HighlightsView, type HighlightDraftState } from "./components/HighlightsView";
 import { QuickClipModal } from "./components/QuickClipModal";
-import {
-  ReaderView,
-  type JumpTarget,
-  type ReaderBenchmarkBridge,
-} from "./components/ReaderView";
+import { ReaderView, type JumpTarget } from "./components/ReaderView";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar, type NavSection } from "./components/Sidebar";
-import { StressBenchModal } from "./components/StressBenchModal";
 import {
   createHighlightWriteCoordinator,
   type HighlightWriteCoordinator,
@@ -65,7 +60,6 @@ interface FetchArticlesOpts {
   retryDepth?: number;
   overrideStatus?: NavSection;
   overrideFeedScope?: FeedScope;
-  overrideSearch?: string;
   preserveSelection?: boolean;
   targetCount?: number;
 }
@@ -109,7 +103,6 @@ export function App() {
   const [search, setSearch] = useState("");
   const [articles, setArticles] = useState<ArticleSummary[]>([]);
   const [totalArticles, setTotalArticles] = useState(0);
-  const [listElapsedMs, setListElapsedMs] = useState(0);
   const [nextCursor, setNextCursor] = useState<ArticleCursor | null>(null);
   const [nextOffset, setNextOffset] = useState<number | null>(null);
   const [loadingList, setLoadingList] = useState(false);
@@ -134,7 +127,6 @@ export function App() {
 
   const [showSettings, setShowSettings] = useState(false);
   const [showQuickClip, setShowQuickClip] = useState(false);
-  const [showStressBench, setShowStressBench] = useState(false);
 
   const navRef = useRef<NavSection>(nav);
   const selectedFeedScopeRef = useRef<FeedScope>(selectedFeedScope);
@@ -169,8 +161,6 @@ export function App() {
   const loadArticleAndHighlightsRef = useRef<
     (articleId: string | null, attempt?: number, opts?: { isAutoRefresh?: boolean }) => Promise<void>
   >(async () => {});
-  const benchmarkBridgeRef = useRef<ReaderBenchmarkBridge | null>(null);
-  const listScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Explicit hidden/suspended lifecycle state so background events never resurrect unloaded heavy DOM
   // and never drop an unsaved annotation draft while the user has the note editor open.
@@ -413,7 +403,7 @@ export function App() {
   const fetchArticles = useCallback(async (opts: FetchArticlesOpts = {}) => {
     const activeSection = opts.overrideStatus ?? navRef.current;
     const activeFeedScope = opts.overrideFeedScope ?? selectedFeedScopeRef.current;
-    const activeSearch = (opts.overrideSearch ?? searchRef.current).trim();
+    const activeSearch = searchRef.current.trim();
     if (activeSection === "highlights") return;
 
     const seq = ++listSeqRef.current;
@@ -435,7 +425,6 @@ export function App() {
             retryDepth: retryDepth + 1,
             overrideStatus: opts.overrideStatus,
             overrideFeedScope: opts.overrideFeedScope,
-            overrideSearch: opts.overrideSearch,
             preserveSelection: opts.preserveSelection,
             targetCount: opts.targetCount,
           });
@@ -446,7 +435,6 @@ export function App() {
       let currentCursor: ArticleCursor | null = opts.cursor ?? null;
       let currentOffset: number | null = opts.offset ?? 0;
       let lastTotalCount = 0;
-      let totalElapsedMs = 0;
       let lastNextCursor: ArticleCursor | null = null;
       let lastNextOffset: number | null = null;
 
@@ -475,7 +463,6 @@ export function App() {
 
         collected.push(...page.items);
         lastTotalCount = page.totalCount;
-        totalElapsedMs += page.elapsedMs;
         lastNextCursor = page.nextCursor;
         lastNextOffset = page.nextOffset;
 
@@ -520,7 +507,6 @@ export function App() {
 
       setArticles((prev) => (isAppend ? [...prev, ...finalItems] : finalItems));
       setTotalArticles(lastTotalCount);
-      setListElapsedMs(totalElapsedMs);
       setNextCursor(lastNextCursor);
       setNextOffset(lastNextOffset);
 
@@ -1397,7 +1383,6 @@ export function App() {
           onSelect={(section) => setNav(section)}
           ingestStatus={ingestStatus}
           onOpenQuickClip={() => setShowQuickClip(true)}
-          onOpenStressBench={() => setShowStressBench(true)}
           onOpenSettings={() => setShowSettings(true)}
         />
       )}
@@ -1440,7 +1425,6 @@ export function App() {
                 embedded
                 items={articles}
                 totalCount={totalArticles}
-                elapsedMs={listElapsedMs}
                 selectedId={selectedArticleId}
                 search={search}
                 loading={loadingList}
@@ -1456,14 +1440,12 @@ export function App() {
                     fetchArticles({ cursor: nextCursor, append: true });
                   }
                 }}
-                scrollContainerRefExternal={listScrollRef}
               />
             </div>
           ) : !focusMode ? (
             <ArticleList
               items={articles}
               totalCount={totalArticles}
-              elapsedMs={listElapsedMs}
               selectedId={selectedArticleId}
               search={search}
               loading={loadingList}
@@ -1479,7 +1461,6 @@ export function App() {
                   fetchArticles({ cursor: nextCursor, append: true });
                 }
               }}
-              scrollContainerRefExternal={listScrollRef}
             />
           ) : null}
 
@@ -1553,7 +1534,6 @@ export function App() {
             onFetchFullText={handleFetchFullText}
             onFetchFullTextAuto={handleFetchFullTextAuto}
             onOpenExternalUrl={(url) => platform.openExternalUrl(url)}
-            benchmarkBridgeRef={benchmarkBridgeRef}
           />
         </>
       )}
@@ -1585,45 +1565,6 @@ export function App() {
             });
           }}
           onClose={() => setShowQuickClip(false)}
-        />
-      )}
-
-      {showStressBench && (
-        <StressBenchModal
-          benchmarkBridgeRef={benchmarkBridgeRef}
-          listScrollRef={listScrollRef}
-          onPrepareForBench={() => {
-            // Update both refs and state synchronously so in-flight bench closures see inbox + empty search
-            searchRef.current = "";
-            navRef.current = "inbox";
-            setSearch("");
-            setNav("inbox");
-          }}
-          onSelectLongArticle={(id) => {
-            navRef.current = "inbox";
-            setNav("inbox");
-            selectedArticleIdRef.current = id;
-            setSelectedArticleId(id);
-          }}
-          onRefreshList={async () => {
-            await fetchArticlesRef.current({
-              cursor: null,
-              offset: 0,
-              append: false,
-              overrideStatus: "inbox",
-              overrideSearch: "",
-            });
-            setHighlightsRefreshTick((t) => t + 1);
-          }}
-          onAfterCleanup={async () => {
-            selectedArticleIdRef.current = null;
-            setSelectedArticleId(null);
-            setReaderState(null);
-            articleListWriteSeqRef.current += 1;
-            await fetchArticlesRef.current({ cursor: null, offset: 0, append: false });
-            setHighlightsRefreshTick((t) => t + 1);
-          }}
-          onClose={() => setShowStressBench(false)}
         />
       )}
     </div>

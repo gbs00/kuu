@@ -288,8 +288,9 @@ export function ReaderView({
   const [showToc, setShowToc] = useState(false);
   const [selectionSnapshot, setSelectionSnapshot] = useState<SelectionSnapshot | null>(null);
   const [clickedToolbar, setClickedToolbar] = useState<ClickedHighlightToolbar | null>(null);
-  const [activeHighlightId, setActiveHighlightId] = useState<string | null>(null);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  // Only an open editor or toolbar owns the temporary overlay and active margin card.
+  const activeHighlightId = editingNoteId ?? clickedToolbar?.highlightId ?? null;
   const [draftNoteText, setDraftNoteText] = useState("");
   const [savingNote, setSavingNote] = useState(false);
   const [marginPositions, setMarginPositions] = useState<MarginNotePosition[]>([]);
@@ -361,6 +362,18 @@ export function ReaderView({
     };
   }, [showToc]);
 
+  const clearProseSelection = useCallback(() => {
+    // Invalidate pending selection actions even if focus has already moved to an input.
+    selectionSeqRef.current += 1;
+    setSelectionSnapshot(null);
+    const prose = proseRef.current;
+    const selection = window.getSelection();
+    if (!prose || !selection || selection.isCollapsed) return;
+    if (prose.contains(selection.anchorNode) || prose.contains(selection.focusNode)) {
+      selection.removeAllRanges();
+    }
+  }, []);
+
   const openNoteModal = useCallback((highlightId: string, initialText: string) => {
     if (editingNoteIdRef.current === highlightId) return;
     if (savingHighlightIdsRef.current?.has(highlightId)) {
@@ -380,11 +393,11 @@ export function ReaderView({
     busyNoticeHighlightIdRef.current = null;
     setActionError(null);
     setSavingNote(false);
+    clearProseSelection();
     setClickedToolbar(null);
-    setActiveHighlightId(highlightId);
     setEditingNoteId(highlightId);
     setDraftNoteText(initialText);
-  }, []);
+  }, [clearProseSelection]);
 
   // Pure side-effect ordering: never mutate refs or invoke nested setState inside a state updater
   const closeNoteModal = useCallback((onlyIfId?: string) => {
@@ -435,16 +448,12 @@ export function ReaderView({
 
   // Reset per-article transient state & clear card height cache on switch or suspend
   useEffect(() => {
-    selectionSeqRef.current += 1;
     editSessionSeqRef.current += 1;
     saveReqSeqRef.current += 1;
     draftRevisionRef.current += 1;
     editingNoteIdRef.current = null;
     pointerSelectingRef.current = false;
     onReadingInteractionChangeRef.current?.(false);
-    setSelectionSnapshot(null);
-    setClickedToolbar(null);
-    setActiveHighlightId(null);
     setEditingNoteId(null);
     setSavingNote(false);
     setShowToc(false);
@@ -465,15 +474,13 @@ export function ReaderView({
     }
   }, [article?.id]);
 
-  // Invalidate stale selection/toolbar whenever same-ID article markdown content or revision changes
+  // Invalidate the selection and toolbar on article switches and same-article revisions.
   useEffect(() => {
     contentVersionRef.current += 1;
-    selectionSeqRef.current += 1;
-    setSelectionSnapshot(null);
+    clearProseSelection();
     setClickedToolbar(null);
     setNeedsContentSync(false);
-    window.getSelection()?.removeAllRanges();
-  }, [article?.id, article?.contentMarkdown, article?.contentRevision]);
+  }, [article?.id, article?.contentMarkdown, article?.contentRevision, clearProseSelection]);
 
   // Prune stale deleted highlight IDs from cardHeightMapRef so cache never leaks
   useEffect(() => {
@@ -501,11 +508,9 @@ export function ReaderView({
         setLightboxSrc(null);
       } else if (editingNoteId) {
         closeNoteModal();
-      } else if (clickedToolbar) {
+      } else if (clickedToolbar || selectionSnapshot) {
         setClickedToolbar(null);
-        setActiveHighlightId(null);
-      } else if (selectionSnapshot) {
-        setSelectionSnapshot(null);
+        clearProseSelection();
       }
     };
     const onWindowMouseUp = () => {
@@ -520,7 +525,7 @@ export function ReaderView({
       window.removeEventListener("mouseup", onWindowMouseUp);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [lightboxSrc, editingNoteId, clickedToolbar, selectionSnapshot, closeNoteModal]);
+  }, [lightboxSrc, editingNoteId, clickedToolbar, selectionSnapshot, closeNoteModal, clearProseSelection]);
 
   useEffect(() => {
     if (!benchmarkBridgeRef) return;
@@ -713,7 +718,7 @@ export function ReaderView({
       if (hasPopoverRef.current) {
         hasPopoverRef.current = false;
         setClickedToolbar(null);
-        setSelectionSnapshot(null);
+        clearProseSelection();
       }
       const shouldDim = top > 48;
       if (shouldDim !== isDimmed) {
@@ -723,19 +728,19 @@ export function ReaderView({
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => scroller.removeEventListener("scroll", onScroll);
-  }, [article?.id, onScrollTopChange]);
+  }, [article?.id, onScrollTopChange, clearProseSelection]);
 
   const openHighlightToolbar = useCallback((hit: HighlightItem, clientX: number, clientY: number) => {
+    if (editingNoteIdRef.current !== null) return;
     const anchorRect = getHighlightAnchorRect(resolvedRef.current, hit.id, clientY) ?? {
       left: clientX - 40,
       top: clientY - 10,
       width: 80,
       height: 20,
     };
-    setSelectionSnapshot(null);
-    setActiveHighlightId(hit.id);
+    clearProseSelection();
     setClickedToolbar({ highlightId: hit.id, rect: anchorRect });
-  }, []);
+  }, [clearProseSelection]);
 
   const handleOpenCardEditor = useCallback(
     (h: HighlightItem) => {
@@ -745,13 +750,16 @@ export function ReaderView({
   );
 
   const handleProseMouseDown = useCallback(() => {
+    if (editingNoteIdRef.current !== null) return;
+    // A new drag owns the selection even before mouseup captures its final range.
+    selectionSeqRef.current += 1;
     pointerSelectingRef.current = true;
     onReadingInteractionChangeRef.current?.(true);
   }, []);
 
   const handleProseMouseUp = useCallback(() => {
     pointerSelectingRef.current = false;
-    if (!proseRef.current || !currentArticleIdRef.current) {
+    if (editingNoteIdRef.current !== null || !proseRef.current || !currentArticleIdRef.current) {
       onReadingInteractionChangeRef.current?.(false);
       return;
     }
@@ -834,11 +842,10 @@ export function ReaderView({
       if (hit) {
         openHighlightToolbar(hit, e.clientX, e.clientY);
       } else {
-        if (clickedToolbar) setClickedToolbar(null);
-        if (activeHighlightId) setActiveHighlightId(null);
+        setClickedToolbar(null);
       }
     },
-    [activeHighlightId, clickedToolbar, openHighlightToolbar, handleOpenExternalUrl]
+    [openHighlightToolbar, handleOpenExternalUrl]
   );
 
   const handleProseContextMenu = useCallback(
@@ -875,10 +882,8 @@ export function ReaderView({
         if (currentArticleIdRef.current !== capturedArticleId) return;
         setClickedToolbar((prev) => (prev?.highlightId === highlightId ? null : prev));
         closeNoteModal(highlightId);
-        setActiveHighlightId((prev) => (prev === highlightId ? null : prev));
         if (clearSelectionIfSameSeq && selectionSeqRef.current === capturedSeq) {
-          setSelectionSnapshot(null);
-          window.getSelection()?.removeAllRanges();
+          clearProseSelection();
         }
       } catch (err) {
         if (currentArticleIdRef.current !== capturedArticleId) return;
@@ -893,7 +898,7 @@ export function ReaderView({
         });
       }
     },
-    [onDeleteHighlight, onDismissExternalError]
+    [onDeleteHighlight, onDismissExternalError, closeNoteModal, clearProseSelection]
   );
 
   const handleDeleteFromSelectionSafe = useCallback(
@@ -904,7 +909,7 @@ export function ReaderView({
         selectionSnapshot.articleId !== currentArticleIdRef.current ||
         selectionSnapshot.contentVersion !== contentVersionRef.current
       ) {
-        setSelectionSnapshot(null);
+        clearProseSelection();
         return;
       }
       // Re-verify against the latest resolved index at click time so concurrent creations never cause wrong deletes
@@ -915,7 +920,7 @@ export function ReaderView({
       }
       await handleDeleteHighlightSafe(expectedHighlightId, true);
     },
-    [selectionSnapshot, handleDeleteHighlightSafe]
+    [selectionSnapshot, handleDeleteHighlightSafe, clearProseSelection]
   );
 
   const handleUpdateHighlightSafe = useCallback(
@@ -950,7 +955,7 @@ export function ReaderView({
         selectionSnapshot.articleId !== currentArticleIdRef.current ||
         selectionSnapshot.contentVersion !== contentVersionRef.current
       ) {
-        setSelectionSnapshot(null);
+        clearProseSelection();
         return;
       }
       const capturedSeq = selectionSeqRef.current;
@@ -961,12 +966,10 @@ export function ReaderView({
       }
       const ok = await handleUpdateHighlightSafe(expectedHighlightId, patch);
       if (ok && selectionSeqRef.current === capturedSeq) {
-        setActiveHighlightId(expectedHighlightId);
-        setSelectionSnapshot(null);
-        window.getSelection()?.removeAllRanges();
+        clearProseSelection();
       }
     },
-    [selectionSnapshot, handleUpdateHighlightSafe]
+    [selectionSnapshot, handleUpdateHighlightSafe, clearProseSelection]
   );
 
   const handleOpenNoteFromSelectionSafe = useCallback(
@@ -976,7 +979,7 @@ export function ReaderView({
         selectionSnapshot.articleId !== currentArticleIdRef.current ||
         selectionSnapshot.contentVersion !== contentVersionRef.current
       ) {
-        setSelectionSnapshot(null);
+        clearProseSelection();
         return;
       }
       const liveOverlaps = findOverlappingHighlights(indexRef.current, selectionSnapshot.anchor);
@@ -985,11 +988,9 @@ export function ReaderView({
         return;
       }
       const target = liveOverlaps[0];
-      setSelectionSnapshot(null);
-      window.getSelection()?.removeAllRanges();
       openNoteModal(target.id, target.note);
     },
-    [selectionSnapshot, openNoteModal]
+    [selectionSnapshot, openNoteModal, clearProseSelection]
   );
 
   const handleQuickHighlight = async (color: HighlightColor, shouldOpenNote = false) => {
@@ -998,7 +999,7 @@ export function ReaderView({
       selectionSnapshot.articleId !== article.id ||
       selectionSnapshot.contentVersion !== contentVersionRef.current
     ) {
-      setSelectionSnapshot(null);
+      clearProseSelection();
       return;
     }
     const anchor = selectionSnapshot.anchor;
@@ -1045,17 +1046,11 @@ export function ReaderView({
       ) {
         return;
       }
-      if (selectionSeqRef.current === capturedSeq) {
-        window.getSelection()?.removeAllRanges();
-        setSelectionSnapshot(null);
-      }
-      // Only switch active highlight / open note editor if no newer edit session started while in flight
+      if (selectionSeqRef.current !== capturedSeq || editSessionSeqRef.current !== myEditSeq) return;
       if (shouldOpenNote) {
-        if (editSessionSeqRef.current === myEditSeq) {
-          openNoteModal(created.id, "");
-        }
-      } else if (editSessionSeqRef.current === myEditSeq) {
-        setActiveHighlightId(created.id);
+        openNoteModal(created.id, "");
+      } else {
+        clearProseSelection();
       }
     } catch (err) {
       if (currentArticleIdRef.current !== capturedArticleId) return;
@@ -1086,9 +1081,8 @@ export function ReaderView({
       const result = await onFetchFullText(capturedArticleId, capturedRevision);
       if (currentArticleIdRef.current !== capturedArticleId) return;
       if (result.upgraded) {
-        setSelectionSnapshot(null);
+        clearProseSelection();
         setClickedToolbar(null);
-        window.getSelection()?.removeAllRanges();
         setFullTextNotice("已抓取完整正文");
       } else if (result.reason) {
         setFullTextNotice(result.reason);
@@ -1110,11 +1104,10 @@ export function ReaderView({
       if (!article) return;
       const mdQuote = `> ${quote}\n>\n> — [${article.title}](${article.originalUrl})`;
       navigator.clipboard?.writeText(mdQuote);
-      setSelectionSnapshot(null);
+      clearProseSelection();
       setClickedToolbar(null);
-      window.getSelection()?.removeAllRanges();
     },
-    [article]
+    [article, clearProseSelection]
   );
 
   const handleSaveNote = async () => {
@@ -1900,7 +1893,14 @@ export function ReaderView({
               }}
               title={`切换颜色 (${c})`}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => handleUpdateHighlightSafe(toolbarHighlight.id, { color: c })}
+              onClick={async () => {
+                const capturedSeq = selectionSeqRef.current;
+                const ok = await handleUpdateHighlightSafe(toolbarHighlight.id, { color: c });
+                if (ok && selectionSeqRef.current === capturedSeq) {
+                  clearProseSelection();
+                  setClickedToolbar(null);
+                }
+              }}
             />
           ))}
           <div className="selection-divider" />

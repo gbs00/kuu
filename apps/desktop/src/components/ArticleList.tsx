@@ -6,7 +6,6 @@ import type { ArticleSummary } from "@kuu/shared";
 interface ArticleListProps {
   items: ArticleSummary[];
   totalCount: number;
-  elapsedMs: number;
   selectedId: string | null;
   search: string;
   loading: boolean;
@@ -15,7 +14,6 @@ interface ArticleListProps {
   onSearchChange: (val: string) => void;
   onSelect: (id: string) => void;
   onLoadMore: () => void;
-  scrollContainerRefExternal?: React.RefObject<HTMLDivElement | null>;
 }
 
 function formatDateShort(ts: number): string {
@@ -28,7 +26,6 @@ function formatDateShort(ts: number): string {
 export function ArticleList({
   items,
   totalCount,
-  elapsedMs,
   selectedId,
   search,
   loading,
@@ -37,10 +34,8 @@ export function ArticleList({
   onSearchChange,
   onSelect,
   onLoadMore,
-  scrollContainerRefExternal,
 }: ArticleListProps) {
-  const internalRef = useRef<HTMLDivElement | null>(null);
-  const scrollRef = scrollContainerRefExternal ?? internalRef;
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const rowVirtualizer = useVirtualizer({
     count: items.length,
@@ -81,9 +76,6 @@ export function ArticleList({
         </div>
         <div className="search-meta" data-tauri-drag-region>
           <span style={{ pointerEvents: "none" }}>共 {totalCount.toLocaleString()} 篇</span>
-          <span style={{ pointerEvents: "none" }}>
-            {elapsedMs > 0 ? `${elapsedMs.toFixed(1)} ms` : ""}
-          </span>
         </div>
       </div>
 
