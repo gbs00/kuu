@@ -1,7 +1,6 @@
 use crate::db::Database;
 use crate::media::{
-    sanitize_image_candidate_urls, EnqueueResult, ImageJob, MediaCacheQueue, MediaJobKind,
-    MAX_CLIP_IMAGES_PER_ARTICLE,
+    EnqueueResult, ImageJob, MediaCacheQueue, MediaJobKind,
 };
 use crate::models::{
     ArticleEventPayload, ClipPayload, IngestServerStatus, EVENT_ARTICLE_CLIPPED,
@@ -345,26 +344,24 @@ async fn handle_clip(
     State(state): State<IngestState>,
     Json(payload): Json<ClipPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiError>)> {
-    let raw_urls: Vec<String> = payload
-        .images
-        .as_ref()
-        .map(|imgs| imgs.iter().map(|c| c.original_url.clone()).collect())
-        .unwrap_or_default();
-    let image_urls = sanitize_image_candidate_urls(&raw_urls, MAX_CLIP_IMAGES_PER_ARTICLE);
-
-    let clip_res = state.db.upsert_clip(payload).await.map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(ApiError {
-                ok: false,
-                error: e,
-            }),
-        )
-    })?;
+    let clip_res = state
+        .db
+        .upsert_clip(crate::db::ClipOrigin::Browser, payload)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    ok: false,
+                    error: e,
+                }),
+            )
+        })?;
 
     let article_id = clip_res.article.summary.id.clone();
 
-    if let Some(ref handle) = state.app_handle {
+    // A duplicate only merges missing metadata. Do not hijack the reader.
+    if let Some(handle) = state.app_handle.as_ref().filter(|_| !clip_res.deduplicated) {
         let _ = handle.emit(
             EVENT_ARTICLE_CLIPPED,
             ArticleEventPayload {
@@ -375,12 +372,16 @@ async fn handle_clip(
 
     // Bounded high-priority clip media queue — carries expected_content_revision to prevent stale attaches
     let mut media_queue_full = false;
-    if !image_urls.is_empty() && !clip_res.preserved_user_edits {
+    if !clip_res.queue_urls.is_empty() {
         match state.media_queue.enqueue_clip(ImageJob {
             article_id: article_id.clone(),
-            expected_content_revision: clip_res.article.content_revision,
-            urls: image_urls,
-            kind: MediaJobKind::Manual,
+            expected_content_revision: clip_res.article.summary.content_revision,
+            urls: clip_res.queue_urls.clone(),
+            kind: if clip_res.deduplicated {
+                MediaJobKind::ManualRetry
+            } else {
+                MediaJobKind::Manual
+            },
         }) {
             EnqueueResult::Enqueued | EnqueueResult::AlreadyInFlight => {}
             EnqueueResult::BudgetExhausted | EnqueueResult::QueueFull | EnqueueResult::Closed => {
@@ -498,6 +499,40 @@ mod tests {
         assert_eq!(first["ok"], true);
         assert_eq!(first["deduplicated"], false);
 
+        for (extra, valid) in [
+            (serde_json::json!({"sourceType":"clip"}), true),
+            (serde_json::json!({"sourceType":"rss"}), false),
+            (serde_json::json!({"sourceType":"manual"}), false),
+            (serde_json::json!({"forceOverwrite":true}), false),
+            (
+                serde_json::json!({"url":"https://NOTES.kuu.local/12345/?utm_source=x"}),
+                false,
+            ),
+        ] {
+            let mut payload = serde_json::json!({
+                "url":"https://example.com/zen/?utm_source=edge",
+                "title":"替换标题", "contentMarkdown":"第二版正文"
+            });
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let response = client
+                .post(format!("{}/api/clip", status.bind_addr))
+                .header("X-Kuu-Token", token.as_str())
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            if valid {
+                let result: serde_json::Value = response.json().await.unwrap();
+                assert_eq!(result["articleId"], first["articleId"]);
+                assert_eq!(result["deduplicated"], true);
+                assert_eq!(result["title"], "禅意剪存测试");
+            } else {
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+        }
         let check: serde_json::Value = client
             .post(format!("{}/api/check-url", status.bind_addr))
             .header("X-Kuu-Token", token.as_str())

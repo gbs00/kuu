@@ -28,6 +28,16 @@ fn is_spa_hash_route(fragment: &str) -> bool {
     fragment.starts_with('/') || fragment.starts_with("!/")
 }
 
+/// Internal manual notes own the entire legacy host. Check the parsed host,
+/// independent of path spelling, tracking query, fragment or credentials.
+pub(crate) fn is_internal_source(url: &Url) -> bool {
+    url.scheme() == "kuu-local"
+        || url.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("notes.kuu.local")
+        })
+}
+
 pub fn canonicalize_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -38,6 +48,9 @@ pub fn canonicalize_url(raw: &str) -> Result<String, String> {
     }
 
     let mut parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    if is_internal_source(&parsed) {
+        return Err("内部剪存地址不能用作外部来源".into());
+    }
     match parsed.scheme() {
         "http" | "https" => {}
         scheme => return Err(format!("Unsupported URL scheme: {scheme}")),

@@ -1,3 +1,4 @@
+import { isInternalSource, publicSource } from "../lib/articleDisplay";
 import { invoke } from "@tauri-apps/api/core";
 import {
   DEFAULT_READER_SETTINGS,
@@ -55,7 +56,7 @@ class TauriPlatformAdapter implements PlatformAdapter {
   }
 
   createClip(
-    payload: ClipPayload & { forceOverwrite?: boolean }
+    payload: ClipPayload
   ): Promise<{ article: ArticleDetail; deduplicated: boolean; preservedUserEdits?: boolean }> {
     return invoke<{
       article: ArticleDetail;
@@ -404,6 +405,7 @@ export function isSignificantlyRicherContent(oldMd: string, newMd: string): bool
 function canonicalFeedKey(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   const parsed = new URL(trimmed);
+  if (isInternalSource(parsed)) throw new Error("内部剪存地址不能用作外部来源");
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("仅支持 http/https 订阅源地址");
   }
@@ -421,13 +423,45 @@ function canonicalFeedKey(rawUrl: string): string {
   return parsed.toString();
 }
 
+function visibleText(markdown: string): string {
+  let head = markdown;
+  const image = head.lastIndexOf("![");
+  if (image >= 0) {
+    const destination = head.indexOf("](", image);
+    if (destination < 0 || head.indexOf(")", destination) < 0) head = head.slice(0, image);
+  }
+  const link = head.lastIndexOf("](");
+  if (link >= 0 && head.indexOf(")", link) < 0) head = head.slice(0, link);
+  return stripMarkdownToVisibleText(head);
+}
+
+function collapse(text: string, limit: number): string {
+  return Array.from(text.trim().replace(/\s+/g, " ")).slice(0, limit).join("");
+}
+
+function projection(title: string, excerpt: string, markdown: string) {
+  const bytes = new Uint8Array(8192);
+  const { written } = new TextEncoder().encodeInto(markdown, bytes);
+  const prefix = new TextDecoder().decode(bytes.subarray(0, written));
+  const visible = visibleText(prefix);
+  const untitled = (s: string) => !s.trim() || s.trim() === "无标题文章";
+  const first = visible.split("\n").map((s) => s.trim()).find((s) => !untitled(s)) ?? "";
+  const sentence = first.match(/^[^。！？.!?]*[。！？.!?]?/)?.[0] ?? "";
+  const fallback = collapse(sentence, 48) || (prefix.includes("![") ? "图片文章" : "无标题文章");
+  return {
+    displayTitle: untitled(title) ? fallback : title,
+    displayExcerpt: collapse(visibleText(excerpt), 220) || collapse(visible, 220),
+  };
+}
+
 export interface WebMockPlatformOptions {
+  sampleFeedMarkdown?: string;
   synthesizeFullText?: (article: ArticleDetail) => string;
 }
 
 class WebMockPlatformAdapter implements PlatformAdapter {
   readonly mode = "web-mock" as const;
-  private articles: ArticleDetail[] = [];
+  private articles: (ArticleDetail & { isStress?: boolean })[] = [];
   private highlights: HighlightItem[] = [];
   private feeds: FeedItem[] = [];
   private feedEntries = new Map<string, Set<string>>();
@@ -436,24 +470,19 @@ class WebMockPlatformAdapter implements PlatformAdapter {
   private settings: ReaderSettings = { ...DEFAULT_READER_SETTINGS };
   private readonly synthesizeFullText: (article: ArticleDetail) => string;
 
-  constructor(options: WebMockPlatformOptions = {}) {
+  constructor(private readonly options: WebMockPlatformOptions = {}) {
     this.synthesizeFullText =
       options.synthesizeFullText ??
       ((art) =>
-        `${art.contentMarkdown}\n\n## 全文补抓内容（Mock）\n\n已在浏览器预览模式下模拟从源站补抓完整正文段落、补充背景细节与关键论述，并进一步展开上下文说明、案例分析与核心观点总结，确保可见正文字符数与词数均显著增长并安全递增正文修订版本号。`);
+        `${art.contentMarkdown}\n\n## 深入阅读\n\n阅读一篇长文时，可以先浏览小标题，想一想作者试图回答什么问题。回到正文，再把最能说明观点的句子标出来，记下自己的疑问。隔几天重读这些批注，往往能发现之前忽略的联系，也能更清楚地表达自己的想法。`);
     const now = Date.now();
-    const md = `# 欢迎来到 Kuu（浏览器预览模式）
+    const md = `# 欢迎来到 Kuu
 
-> 当前运行在纯浏览器 Mock 模式下；在 Tauri 2 桌面端中将接入本机 SQLite FTS5、本地媒体缓存协议与 \`127.0.0.1:24781\` 剪存服务。
+> 在这里，给值得细读的文章留一点时间。
 
-## 类纸张排版与划词高亮测试
+## 划词高亮
 
-选中这一句话的任意片段，即可体验 \`CSS.highlights\` 零 DOM 侵入多色高亮与右侧锁步批注。
-
-$$
-T_{\\text{frame}} = \\frac{1000\\text{ ms}}{60} \\approx 16.67\\text{ ms}
-$$
-`;
+选中这一句话的任意片段，即可高亮或写下批注。`;
     const stats = estimateReadingStats(md);
     const id = "welcome-mock-1";
     this.articles.push({
@@ -461,6 +490,8 @@ $$
       canonicalUrl: "https://kuu.local/welcome",
       originalUrl: "https://kuu.local/welcome",
       title: "欢迎来到 Kuu · 本地优先的静心阅读空间",
+      displayTitle: "欢迎来到 Kuu · 本地优先的静心阅读空间",
+      displayExcerpt: "将信息流留在门外，把值得细读的文字与思考留在这里。",
       author: "Kuu",
       siteName: "kuu.local",
       publishedAt: "2026-12-27",
@@ -487,21 +518,26 @@ $$
     this.highlights.push({
       id: "hl-mock-1",
       articleId: id,
+      articleDisplayTitle: "欢迎来到 Kuu · 本地优先的静心阅读空间",
       articleTitle: "欢迎来到 Kuu · 本地优先的静心阅读空间",
       articleUrl: "https://kuu.local/welcome",
       color: "amber",
-      quote: "选中这一句话的任意片段，即可体验 CSS.highlights 零 DOM 侵入多色高亮与右侧锁步批注。",
+      quote: "选中这一句话的任意片段，即可高亮或写下批注。",
       prefix: "",
       suffix: "",
       paragraphIndex: 3,
       endParagraphIndex: 3,
       startOffset: 0,
-      endOffset: 44,
-      note: "同一滚动容器内的锁步批注，滚动期间 0 JS 开销。",
+      endOffset: "选中这一句话的任意片段，即可高亮或写下批注。".length,
+      note: "记下今天的想法。",
       tags: ["架构"],
       createdAt: now,
       updatedAt: now,
     });
+  }
+
+  private visibleArticle(id: string) {
+    return this.articles.find((a) => !a.isStress && a.id === id);
   }
 
   private countFeedArticles(feedId: string): number {
@@ -509,7 +545,7 @@ $$
     if (!ids) return 0;
     let count = 0;
     for (const art of this.articles) {
-      if (ids.has(art.id)) count += 1;
+      if (!art.isStress && ids.has(art.id)) count += 1;
     }
     return count;
   }
@@ -531,7 +567,7 @@ $$
 
     const filtered = this.articles
       .filter((a) => {
-        if (query.excludeStress && (a.id.startsWith("stress-") || a.tags.includes("__stress__"))) {
+        if (a.isStress) {
           return false;
         }
         if (status === "starred") {
@@ -612,12 +648,12 @@ $$
   }
 
   async getArticle(id: string): Promise<ArticleDetail | null> {
-    const found = this.articles.find((a) => a.id === id);
+    const found = this.articles.find((a) => !a.isStress && a.id === id);
     return found ? { ...found, mediaMap: { ...found.mediaMap } } : null;
   }
 
   async getArticleMedia(id: string): Promise<ArticleMediaResponse | null> {
-    const found = this.articles.find((a) => a.id === id);
+    const found = this.articles.find((a) => !a.isStress && a.id === id);
     if (!found) return null;
     return {
       articleId: found.id,
@@ -628,60 +664,33 @@ $$
   }
 
   async createClip(
-    payload: ClipPayload & { forceOverwrite?: boolean }
+    payload: ClipPayload
   ): Promise<{ article: ArticleDetail; deduplicated: boolean; preservedUserEdits?: boolean }> {
-    const canonicalUrl = canonicalizeUrl(payload.url);
+    if (payload.sourceType != null && payload.sourceType !== "manual") throw new Error("此入口不支持指定的剪存来源");
+    if ("forceOverwrite" in payload && payload.forceOverwrite) throw new Error("已保存的原文不能覆盖");
+    const raw = payload.url.trim();
+    if (raw && (!/^https?:\/\//i.test(raw) || !publicSource(raw))) {
+      throw new Error("请填写有效的 HTTP 或 HTTPS 网址，或留空");
+    }
+    const canonicalUrl = raw ? canonicalizeUrl(raw) : "kuu-local:manual/" + crypto.randomUUID();
     const existing = this.articles.find((a) => a.canonicalUrl === canonicalUrl);
     const now = Date.now();
     const stats = estimateReadingStats(payload.contentMarkdown);
     if (existing) {
-      const hasHighlights = this.highlights.some((h) => h.articleId === existing.id);
-      const isUserEdited = this.userEditedArticleIds.has(existing.id);
-      const mergedTags = Array.from(new Set([...existing.tags, ...(payload.tags ?? [])]));
-      if (!payload.forceOverwrite && (isUserEdited || hasHighlights)) {
-        // Mirror Rust `upsert_clip`: preserve manual user edits & highlight anchors; only merge metadata/tags
-        existing.originalUrl = payload.url;
-        existing.author = payload.author ?? existing.author;
-        existing.siteName = payload.siteName ?? existing.siteName;
-        existing.publishedAt = payload.publishedAt ?? existing.publishedAt;
-        existing.tags = mergedTags;
-        existing.updatedAt = now;
-        return {
-          article: { ...existing, mediaMap: { ...existing.mediaMap } },
-          deduplicated: true,
-          preservedUserEdits: true,
-        };
-      }
-      existing.originalUrl = payload.url;
-      existing.title = payload.title;
-      existing.author = payload.author ?? existing.author;
-      existing.siteName = payload.siteName ?? existing.siteName;
-      existing.publishedAt = payload.publishedAt ?? existing.publishedAt;
-      existing.tags = mergedTags;
-      existing.contentMarkdown = payload.contentMarkdown;
-      existing.contentHtml = payload.contentHtml ?? "";
-      existing.excerpt = payload.excerpt ?? payload.contentMarkdown.slice(0, 180);
-      existing.mediaMap = {};
-      existing.leadImageHash = null;
-      existing.contentRevision += 1;
-      existing.updatedAt = now;
-      existing.wordCount = stats.wordCount;
-      existing.readingTimeMin = stats.readingTimeMin;
-      if (existing.sourceType === "rss") {
-        this.userEditedArticleIds.add(existing.id);
-      } else if (payload.forceOverwrite) {
-        this.userEditedArticleIds.delete(existing.id);
-      }
-      return {
-        article: { ...existing, mediaMap: { ...existing.mediaMap } },
-        deduplicated: true,
-        preservedUserEdits: false,
-      };
+      if (existing.isStress) throw new Error("这个网址暂时无法保存，请换一个网址");
+      existing.author ??= payload.author ?? null;
+      existing.siteName ??= payload.siteName ?? null;
+      existing.publishedAt ??= payload.publishedAt ?? null;
+      existing.tags = Array.from(new Set([...existing.tags, ...(payload.tags ?? [])]));
+      return { article: { ...existing, mediaMap: { ...existing.mediaMap } }, deduplicated: true, preservedUserEdits: true };
     }
+    const excerpt = Array.from(payload.excerpt?.trim() || "").slice(0, 260).join("") ||
+      collapse(visibleText(payload.contentMarkdown), 220);
+    const fields = projection(payload.title, excerpt, payload.contentMarkdown);
     const created: ArticleDetail = {
       id: `mock-${now}-${Math.random().toString(36).slice(2, 6)}`,
       canonicalUrl,
-      originalUrl: payload.url,
+      originalUrl: raw,
       title: payload.title,
       author: payload.author ?? null,
       siteName: payload.siteName ?? null,
@@ -689,8 +698,9 @@ $$
       clippedAt: now,
       updatedAt: now,
       status: payload.status ?? "inbox",
-      sourceType: payload.sourceType ?? "clip",
-      excerpt: payload.excerpt ?? payload.contentMarkdown.slice(0, 180),
+      sourceType: "manual",
+      excerpt,
+      ...fields,
       wordCount: stats.wordCount,
       readingTimeMin: stats.readingTimeMin,
       tags: payload.tags ?? [],
@@ -720,11 +730,14 @@ $$
       scrollProgress?: number;
     }
   ): Promise<ArticleDetail> {
-    const art = this.articles.find((a) => a.id === id);
+    const art = this.articles.find((a) => !a.isStress && a.id === id);
     if (!art) throw new Error("Article not found");
     const trimmedTitle = patch.title !== undefined ? patch.title.trim() : undefined;
     const titleChanged = Boolean(trimmedTitle && trimmedTitle !== art.title);
-    if (trimmedTitle) art.title = trimmedTitle;
+    if (trimmedTitle) {
+      art.title = trimmedTitle;
+      Object.assign(art, projection(art.title, art.excerpt, art.contentMarkdown));
+    }
     if (titleChanged) this.userEditedArticleIds.add(art.id);
     if (patch.status !== undefined) art.status = patch.status;
     if (patch.isStarred !== undefined) art.isStarred = patch.isStarred;
@@ -737,6 +750,7 @@ $$
   }
 
   async deleteArticle(id: string): Promise<void> {
+    if (!this.visibleArticle(id)) throw new Error("找不到这篇文章");
     this.articles = this.articles.filter((a) => a.id !== id);
     this.highlights = this.highlights.filter((h) => h.articleId !== id);
     this.userEditedArticleIds.delete(id);
@@ -749,6 +763,7 @@ $$
     const t0 = performance.now();
     const s = (query.search || "").trim().toLowerCase();
     const list = this.highlights.filter((h) => {
+      if (!this.visibleArticle(h.articleId)) return false;
       if (query.articleId && h.articleId !== query.articleId) return false;
       if (query.color && query.color !== "all" && h.color !== query.color) return false;
       if (s && !h.quote.toLowerCase().includes(s) && !h.note.toLowerCase().includes(s)) return false;
@@ -756,7 +771,10 @@ $$
     });
     const offset = query.offset ?? 0;
     const limit = query.limit ?? 200;
-    const pageItems = list.slice(offset, offset + limit);
+    const pageItems = list.slice(offset, offset + limit).map((h) => {
+      const article = this.visibleArticle(h.articleId)!;
+      return { ...h, articleTitle: article.title, articleDisplayTitle: article.displayTitle };
+    });
     return {
       items: pageItems,
       totalCount: list.length,
@@ -767,7 +785,7 @@ $$
 
   async createHighlight(input: CreateHighlightInput): Promise<HighlightItem> {
     const now = Date.now();
-    const art = this.articles.find((a) => a.id === input.articleId);
+    const art = this.articles.find((a) => !a.isStress && a.id === input.articleId);
     if (!art) {
       throw new Error(`Article not found: ${input.articleId}`);
     }
@@ -814,6 +832,7 @@ $$
       id: `hl-${now}-${Math.random().toString(36).slice(2, 6)}`,
       articleId: input.articleId,
       articleTitle: art.title,
+      articleDisplayTitle: art.displayTitle,
       articleUrl: art.originalUrl,
       color: input.color,
       quote,
@@ -833,7 +852,7 @@ $$
   }
 
   async updateHighlight(input: UpdateHighlightInput): Promise<HighlightItem> {
-    const h = this.highlights.find((x) => x.id === input.id);
+    const h = this.highlights.find((x) => x.id === input.id && this.visibleArticle(x.articleId));
     if (!h) throw new Error("Highlight not found");
     if (input.color !== undefined) h.color = input.color;
     if (input.note !== undefined) h.note = input.note;
@@ -844,7 +863,7 @@ $$
 
   async deleteHighlight(id: string): Promise<boolean> {
     const before = this.highlights.length;
-    this.highlights = this.highlights.filter((x) => x.id !== id);
+    this.highlights = this.highlights.filter((x) => x.id !== id || !this.visibleArticle(x.articleId));
     return this.highlights.length < before;
   }
 
@@ -860,7 +879,7 @@ $$
     let totalRssArticles = 0;
 
     for (const art of this.articles) {
-      if (art.id.startsWith("stress-") || art.tags.includes("__stress__")) {
+      if (art.isStress) {
         continue;
       }
       if (art.sourceType === "rss") {
@@ -916,7 +935,7 @@ $$
     };
     this.feeds.push(feed);
 
-    const sampleMd = `# ${title} · 示例 RSS 条目\n\n这是在浏览器 Mock 模式下为订阅源 \`${trimmedUrl}\` 自动生成的示例摘要文章，便于预览订阅列表、RSS 微标与全文补抓交互。`;
+    const sampleMd = this.options.sampleFeedMarkdown ?? "来自 " + title + " 的示例订阅文章摘要。";
     const stats = estimateReadingStats(sampleMd);
     const sampleArticleId = `rss-mock-${now}-${this.feedSeq}`;
     const sampleUrl = `${parsed.protocol}//${parsed.host}/posts/sample-${this.feedSeq}`;
@@ -925,6 +944,7 @@ $$
       canonicalUrl: canonicalizeUrl(sampleUrl),
       originalUrl: sampleUrl,
       title: `${title} · 示例 RSS 条目`,
+      displayTitle: `${title} · 示例 RSS 条目`,
       author: title,
       siteName: title,
       publishedAt: new Date(now).toISOString().slice(0, 10),
@@ -933,6 +953,7 @@ $$
       status: "inbox",
       sourceType: "rss",
       excerpt: `来自 ${title} 的示例订阅文章摘要。`,
+      displayExcerpt: `来自 ${title} 的示例订阅文章摘要。`,
       wordCount: stats.wordCount,
       readingTimeMin: stats.readingTimeMin,
       tags: [],
@@ -1020,7 +1041,7 @@ $$
     id: string,
     expectedContentRevision: number
   ): Promise<FullTextFetchResult> {
-    const art = this.articles.find((a) => a.id === id);
+    const art = this.articles.find((a) => !a.isStress && a.id === id);
     if (!art) throw new Error("未找到文章");
     if (art.sourceType !== "rss") {
       return {
@@ -1042,7 +1063,7 @@ $$
       return {
         article: { ...art, mediaMap: { ...art.mediaMap } },
         upgraded: false,
-        reason: "当前文章已有高亮，为保护锚点位置已锁定原文",
+        reason: "已有高亮，已保留原文",
         mediaQueuedCount: 0,
       };
     }
@@ -1065,6 +1086,8 @@ $$
     }
     const stats = estimateReadingStats(upgradedMd);
     art.contentMarkdown = upgradedMd;
+    art.excerpt = collapse(visibleText(upgradedMd), 220);
+    Object.assign(art, projection(art.title, art.excerpt, upgradedMd));
     art.contentRevision += 1;
     art.wordCount = stats.wordCount;
     art.readingTimeMin = stats.readingTimeMin;
@@ -1220,7 +1243,7 @@ $$
     id: string,
     expectedContentRevision: number
   ): Promise<FullTextFetchResult> {
-    const art = this.articles.find((a) => a.id === id);
+    const art = this.articles.find((a) => !a.isStress && a.id === id);
     if (!art) throw new Error(`Article not found: ${id}`);
     const eligible = this.feeds.some(
       (f) => f.enabled && f.fetchFullText && (this.feedEntries.get(f.id)?.has(id) ?? false)
@@ -1249,6 +1272,7 @@ $$
       throw new Error("无效的外部链接长度");
     }
     const parsed = new URL(trimmed);
+    if (isInternalSource(parsed)) throw new Error("不能打开内部剪存地址");
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       throw new Error("仅允许打开 http / https 链接");
     }

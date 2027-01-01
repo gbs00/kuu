@@ -8,6 +8,7 @@ import {
   estimateReadingStats,
   type AddFeedResponse,
   type ArticleDetail,
+  type ArticleSummary,
   type FeedItem,
   type FeedRefreshResult,
   type HighlightItem,
@@ -31,7 +32,11 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import { App } from "../App.js";
+import { SettingsModal } from "./SettingsModal";
+import { QuickClipModal } from "./QuickClipModal";
+import { articleDates, markdownQuote } from "../lib/articleDisplay";
+import * as articleList from "./ArticleList.js";
+import { App, useReaderSettings } from "../App.js";
 import {
   createWebMockPlatformAdapter,
   isSignificantlyRicherContent,
@@ -110,6 +115,138 @@ describe("FeedsPane & feed query contract", () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it("keeps the latest slider value and rolls back rejected writes to the last persisted value", async () => {
+    let resolve!: (value: typeof DEFAULT_READER_SETTINGS) => void;
+    let reject!: (reason: Error) => void;
+    vi.spyOn(platform, "getSettings").mockResolvedValue(DEFAULT_READER_SETTINGS);
+    vi.spyOn(platform, "updateSettings")
+      .mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockImplementationOnce(() => new Promise((_, failed) => { reject = failed; }));
+    function Harness() {
+      const { settings, settingsError, handleUpdateSettings } = useReaderSettings();
+      return <button onClick={() => handleUpdateSettings({ fontSize: settings.fontSize + 1 })}>
+        {settings.fontSize}{settingsError ? "!" : ""}
+      </button>;
+    }
+    await act(async () => root.render(<Harness />));
+    const button = container.querySelector("button")!;
+    await act(async () => button.click());
+    await act(async () => button.click());
+    await act(async () => resolve({ ...DEFAULT_READER_SETTINGS, fontSize: 18 }));
+    expect(button.textContent).toBe("19");
+    await act(async () => reject(new Error("disk")));
+    expect(button.textContent).toBe("18!");
+  });
+
+  it("rolls back a failed theme immediately while font size is still saving", async () => {
+    let reject!: (reason: Error) => void;
+    let save!: (value: typeof DEFAULT_READER_SETTINGS) => void;
+    vi.spyOn(platform, "getSettings").mockResolvedValue(DEFAULT_READER_SETTINGS);
+    vi.spyOn(platform, "updateSettings")
+      .mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }))
+      .mockImplementationOnce(() => new Promise((done) => { save = done; }));
+    function Harness() {
+      const { settings, handleUpdateSettings } = useReaderSettings();
+      return <button onClick={() => {
+        void handleUpdateSettings({ theme: "ink" });
+        void handleUpdateSettings({ fontSize: 21 });
+      }}>{settings.theme}/{settings.fontSize}</button>;
+    }
+    await act(async () => root.render(<Harness />));
+    await act(async () => container.querySelector("button")!.click());
+    expect(container.textContent).toBe("ink/21");
+    await act(async () => reject(new Error("failed")));
+    expect(container.textContent).toBe("warm/21");
+    await act(async () => save({ ...DEFAULT_READER_SETTINGS, fontSize: 21 }));
+    expect(container.textContent).toBe("warm/21");
+  });
+
+  it("retains a duplicate manual draft until the user saves it without a source", async () => {
+    const mock = createWebMockPlatformAdapter();
+    const url = "https://example.org/first";
+    const { article } = await mock.createClip({ url, title: "首版", contentMarkdown: "旧正文" });
+    vi.spyOn(platform, "createClip").mockImplementation((payload) => mock.createClip(payload));
+    const onClose = vi.fn();
+    const onClipped = vi.fn();
+    act(() => root.render(<QuickClipModal onClipped={onClipped} onClose={onClose} />));
+    const [source, title, tags] = container.querySelectorAll("input");
+    const body = container.querySelector("textarea")!;
+    const submit = async () => act(async () => {
+      container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    act(() => {
+      setInputValue(source, url);
+      setInputValue(title, "我的草稿");
+      setInputValue(tags, "未完");
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(body, "新正文");
+      body.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await submit();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onClipped).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("已保留原文，若需另存可清空来源网址");
+    expect([source.value, title.value, tags.value, body.value]).toEqual([url, "我的草稿", "未完", "新正文"]);
+    expect((await mock.getArticle(article.id))?.contentMarkdown).toBe("旧正文");
+    act(() => setInputValue(source, ""));
+    await submit();
+    expect(onClipped).toHaveBeenCalledWith(expect.objectContaining({ originalUrl: "", contentMarkdown: "新正文" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("bounds mock titles by UTF-8 bytes, keeps raw excerpts and rejects internal sources", async () => {
+    const mock = createWebMockPlatformAdapter();
+    const input = { title: "无标题文章", url: "", contentMarkdown: "无标题文章\n第一句！第二句",
+      excerpt: "[摘要](https://example.org)  ![图](img)\n文字" };
+    const { article } = await mock.createClip(input);
+    expect(article.excerpt).toBe(input.excerpt);
+    expect(article.displayExcerpt).toBe("摘要 文字");
+    expect(article.displayTitle).toBe("第一句！");
+    for (const [contentMarkdown, expected] of [
+      [" ".repeat(8191) + "汉字", "无标题文章"],
+      [" ".repeat(8189) + "汉字", "汉"],
+      ["![图](https://example.org/" + "x".repeat(8192) + ")\n后文", "图片文章"],
+    ]) {
+      const result = await mock.createClip({ ...input, contentMarkdown });
+      expect(result.article.displayTitle).toBe(expected);
+    }
+    for (const url of ["https://NOTES.KUU.local./12345/?utm_source=x", "kuu-local:manual/abc"]) {
+      await expect(mock.createClip({ ...input, url })).rejects.toThrow();
+      await expect(mock.openExternalUrl(url)).rejects.toThrow();
+    }
+  });
+
+  it("opens pairing without PicGo requests and starts manual clips without a placeholder URL", () => {
+    const check = vi.spyOn(platform, "checkPicGo");
+    act(() => root.render(<SettingsModal ingestStatus={null} onClose={vi.fn()} />));
+    expect(check).not.toHaveBeenCalled();
+    expect(container.textContent).not.toMatch(/PicGo|Obsidian|0600|X-Kuu-Token|保存设置/);
+    act(() => root.render(<QuickClipModal onClipped={vi.fn()} onClose={vi.fn()} />));
+    expect(container.querySelector("input")!.value).toBe("");
+    expect(container.textContent).toContain("来源网址（选填）");
+  });
+
+  it("keeps cross-year dates distinct and hides both generations of manual identifiers in quotes", async () => {
+    const mock = createWebMockPlatformAdapter();
+    const input = { url: "", title: "无标题文章", contentMarkdown: "首句。下一句", tags: ["__stress__"] };
+    const { article } = await mock.createClip(input);
+    const second = await mock.createClip(input);
+    expect(second.article.id).not.toBe(article.id);
+    expect(article.displayTitle).toBe("首句。");
+    expect((await mock.listArticles({ excludeStress: false })).items.some((a) => a.id === article.id)).toBe(true);
+    for (const originalUrl of [article.canonicalUrl, "https://notes.kuu.local/12345", ""]) {
+      const quote = markdownQuote("摘录", { ...article, originalUrl }, "我的批注");
+      expect(quote).toContain("首句。");
+      expect(quote).not.toMatch(/kuu-local|notes.kuu.local/);
+    }
+    await expect(mock.createClip({ ...input, sourceType: "rss" })).rejects.toThrow();
+    const clippedAt = new Date(2027, 0, 1).getTime();
+    const dates = articleDates({ clippedAt, publishedAt: "2026-12-31" }, 2027);
+    expect(dates.clipped).toBe("01-01");
+    expect(dates.published).toBe("2026-12-31");
+    expect(dates.title).toContain("2027-01-01");
+    expect(articleDates({ clippedAt, publishedAt: "2026-02-29" }).published).toBe("");
   });
 
   function renderPane(overrides: Partial<FeedsPaneProps> = {}) {
@@ -404,7 +541,7 @@ describe("FeedsPane & feed query contract", () => {
       unsubBtn.click();
     });
     expect(onDeleteFeed).not.toHaveBeenCalled();
-    expect(container.textContent).toContain("退订后将保留已保存的文章与高亮笔记");
+    expect(container.textContent).toContain("退订后将保留已保存的文章、高亮和批注");
 
     // 1st attempt fails -> surfaces clear error
     const confirmBtn = Array.from(container.querySelectorAll(".feed-config-panel button")).find(
@@ -546,7 +683,7 @@ describe("FeedsPane & feed query contract", () => {
     const nestedFeed = feedsAfterOpml.find((f) => f.url === "https://nested-mock.example.com/feed.xml");
     expect(nestedFeed?.folder).toBe("工程设计");
 
-    // Duplicate clip increments contentRevision when unlocked and freezes when highlighted
+    // Duplicate clip preserves the original at revision 1 even before highlighting
     const clip1 = await platform.createClip({
       url: "https://clip-freeze.example.com/post",
       title: "剪存冻结测试",
@@ -558,19 +695,20 @@ describe("FeedsPane & feed query contract", () => {
       title: "剪存冻结测试",
       contentMarkdown: "二版更新正文内容",
     });
-    expect(clip2.article.contentRevision).toBe(2);
-    expect(clip2.preservedUserEdits).toBe(false);
+    expect(clip2.article.contentRevision).toBe(1);
+    expect(clip2.preservedUserEdits).toBe(true);
+    expect(clip2.article.contentMarkdown).toBe("初版正文内容");
 
     await platform.createHighlight({
       articleId: clip2.article.id,
       color: "amber",
-      quote: "二版更新",
+      quote: "初版正文",
       prefix: "",
       suffix: "",
       paragraphIndex: 0,
       startOffset: 0,
       endOffset: 4,
-      expectedContentRevision: 2,
+      expectedContentRevision: 1,
     });
     const clip3 = await platform.createClip({
       url: "https://clip-freeze.example.com/post",
@@ -578,10 +716,10 @@ describe("FeedsPane & feed query contract", () => {
       contentMarkdown: "试图覆写的第三版正文",
     });
     expect(clip3.preservedUserEdits).toBe(true);
-    expect(clip3.article.contentRevision).toBe(2);
+    expect(clip3.article.contentRevision).toBe(1);
 
     // P2-3: WebMockPlatformAdapter fetchArticleFullText rejects non-RSS & user-edited RSS articles, and refresh returns linkedCount
-    const nonRssFull = await platform.fetchArticleFullText(clip2.article.id, 2);
+    const nonRssFull = await platform.fetchArticleFullText(clip2.article.id, 1);
     expect(nonRssFull.upgraded).toBe(false);
     expect(nonRssFull.reason).toContain("RSS");
 
@@ -589,18 +727,19 @@ describe("FeedsPane & feed query contract", () => {
       await platform.listArticles({ status: "all", feedId: addedB.feed.id })
     ).items[0];
     expect(rssArtB).toBeDefined();
-    // Overwriting an RSS article via createClip marks it user-edited -> blocks subsequent full-text overwrite
+    // A duplicate does not revoke the RSS upgrade path
     const clippedOverRss = await platform.createClip({
       url: rssArtB.originalUrl,
       title: rssArtB.title,
       contentMarkdown: "用户手动剪存的精简内容",
     });
-    const blockedAfterClip = await platform.fetchArticleFullText(
+    const afterClip = await platform.fetchArticleFullText(
       rssArtB.id,
       clippedOverRss.article.contentRevision
     );
-    expect(blockedAfterClip.upgraded).toBe(false);
-    expect(blockedAfterClip.reason).toContain("剪存");
+    expect(clippedOverRss.article.sourceType).toBe("rss");
+    expect(clippedOverRss.article.contentRevision).toBe(1);
+    expect(afterClip.upgraded).toBe(true);
 
     const mockRefreshRes = await platform.refreshFeed(addedB.feed.id);
     expect(mockRefreshRes.linkedCount).toBe(0);
@@ -612,7 +751,7 @@ describe("FeedsPane & feed query contract", () => {
     await platform.deleteArticle(rssArtB.id);
   });
 
-  it("App merges ARTICLE_MEDIA_READY in place via getArticleMedia and coalesces FEED_REFRESHED without disturbing active note draft or selection", async () => {
+  it.each(["selection", "draft"])("App preserves an active %s across ARTICLE_MEDIA_READY and feed refresh", async (mode) => {
     (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = MockResizeObserver;
     const origGetRect = Range.prototype.getBoundingClientRect;
     const origRaf = window.requestAnimationFrame;
@@ -640,6 +779,7 @@ describe("FeedsPane & feed query contract", () => {
       canonicalUrl: "https://example.com/post-1",
       originalUrl: "https://example.com/post-1",
       title: "App 媒体就绪与 RSS 刷新集成验证",
+      displayTitle: "App 媒体就绪与 RSS 刷新集成验证",
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -648,6 +788,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: "测试摘要",
+      displayExcerpt: "测试摘要",
       wordCount: 40,
       readingTimeMin: 1,
       tags: [],
@@ -666,6 +807,7 @@ describe("FeedsPane & feed query contract", () => {
     const hl: HighlightItem = {
       id: "hl-app-1",
       articleId: "art-app-1",
+      articleDisplayTitle: "媒体就绪",
       color: "amber",
       quote: "后段关键结论",
       prefix: "",
@@ -741,6 +883,33 @@ describe("FeedsPane & feed query contract", () => {
       expect(getArticleSpy).toHaveBeenCalledTimes(1);
       expect(listHighlightsSpy).toHaveBeenCalledTimes(1);
       expect(container.querySelector(".kuu-img-placeholder")).not.toBeNull();
+
+      if (mode === "selection") {
+        const node = container.querySelector(".kuu-prose p")!.firstChild!;
+        const range = document.createRange();
+        range.setStart(node, 0);
+        range.setEnd(node, 4);
+        const selection = window.getSelection()!;
+        selection.removeAllRanges();
+        selection.addRange(range);
+        await act(async () => {
+          emitTauriEvent(KUU_EVENTS.ARTICLE_MEDIA_READY, { articleId: art.id });
+        });
+        expect(getArticleMediaSpy).toHaveBeenCalledOnce();
+        expect(selection.toString()).toBe("前段文本");
+        expect(selection.getRangeAt(0).startContainer).toBe(node);
+        expect(selection.getRangeAt(0).endOffset).toBe(4);
+        expect(container.querySelector(".kuu-img-placeholder")).not.toBeNull();
+        act(() => {
+          selection.removeAllRanges();
+          document.dispatchEvent(new Event("selectionchange"));
+        });
+        expect(container.querySelector(".kuu-img-placeholder")).toBeNull();
+        expect(container.querySelector(".kuu-prose img")?.getAttribute("src")).toBe(
+          "kuu-media://localhost/preview/" + "d".repeat(64)
+        );
+        return;
+      }
 
       // Open annotation modal and type unsaved draft
       const card = container.querySelector(".margin-card") as HTMLElement;
@@ -920,6 +1089,7 @@ describe("FeedsPane & feed query contract", () => {
       canonicalUrl: "https://example.com/upgrade-1",
       originalUrl: "https://example.com/upgrade-1",
       title: "后台全文升级文章",
+      displayTitle: "后台全文升级文章",
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -928,6 +1098,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: "测试摘要",
+      displayExcerpt: "测试摘要",
       wordCount: 50 * rev,
       readingTimeMin: 1,
       tags: [],
@@ -946,6 +1117,7 @@ describe("FeedsPane & feed query contract", () => {
     const hl: HighlightItem = {
       id: "hl-upg-1",
       articleId: "art-upgrade-1",
+      articleDisplayTitle: "后台全文升级文章",
       color: "amber",
       quote: "关键批注锚点",
       prefix: "",
@@ -1120,6 +1292,7 @@ describe("FeedsPane & feed query contract", () => {
       canonicalUrl: "https://example.com/race-1",
       originalUrl: "https://example.com/race-1",
       title: "首次加载竞态文章",
+      displayTitle: "首次加载竞态文章",
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -1128,6 +1301,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: "摘要",
+      displayExcerpt: "摘要",
       wordCount: 50 * rev,
       readingTimeMin: 1,
       tags: [],
@@ -1225,6 +1399,7 @@ describe("FeedsPane & feed query contract", () => {
       canonicalUrl: "https://example.com/e1",
       originalUrl: "https://example.com/e1",
       title: "原有订阅文章",
+      displayTitle: "原有订阅文章",
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -1233,6 +1408,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: "摘要一",
+      displayExcerpt: "摘要一",
       wordCount: 30,
       readingTimeMin: 1,
       tags: [],
@@ -1254,6 +1430,7 @@ describe("FeedsPane & feed query contract", () => {
       canonicalUrl: "https://example.com/clipped-2",
       originalUrl: "https://example.com/clipped-2",
       title: "已剪存并新关联到该源的文章",
+      displayTitle: "已剪存并新关联到该源的文章",
       sourceType: "clip",
       clippedAt: 2500,
     };
@@ -1344,6 +1521,7 @@ describe("FeedsPane & feed query contract", () => {
       canonicalUrl: `https://example.com/pg/${i}`,
       originalUrl: `https://example.com/pg/${i}`,
       title: `分页文章 ${i}`,
+      displayTitle: `分页文章 ${i}`,
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -1352,6 +1530,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: `摘要 ${i}`,
+      displayExcerpt: `摘要 ${i}`,
       wordCount: 30,
       readingTimeMin: 1,
       tags: [],
@@ -1462,6 +1641,7 @@ describe("FeedsPane & feed query contract", () => {
       canonicalUrl: `https://example.com/k/${i}`,
       originalUrl: `https://example.com/k/${i}`,
       title: `超长分页文章 ${i}`,
+      displayTitle: `超长分页文章 ${i}`,
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -1470,6 +1650,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: `摘要 ${i}`,
+      displayExcerpt: `摘要 ${i}`,
       wordCount: 30,
       readingTimeMin: 1,
       tags: [],
@@ -1631,15 +1812,12 @@ describe("FeedsPane & feed query contract", () => {
     expect(isSignificantlyRicherContent(punctOld, punctNew)).toBe(false);
 
     const punctMock = createWebMockPlatformAdapter({
+      sampleFeedMarkdown: punctOld,
       synthesizeFullText: () => punctNew,
     });
-    const punctClip = await punctMock.createClip({
-      url: "https://punct-counterexample.example.com/post",
-      title: "中文标点计词反例",
-      sourceType: "rss",
-      contentMarkdown: punctOld,
-    });
-    const punctUpgradeRes = await punctMock.fetchArticleFullText(punctClip.article.id, 1);
+    const punctFeed = await punctMock.addFeed({ url: "https://punct-counterexample.example.com/rss" });
+    const [punct] = (await punctMock.listArticles({ status: "all", feedId: punctFeed.feed.id })).items;
+    const punctUpgradeRes = await punctMock.fetchArticleFullText(punct.id, 1);
     expect(punctUpgradeRes.upgraded).toBe(false);
     expect(punctUpgradeRes.reason).toContain("未比现有正文更完整");
     expect(punctUpgradeRes.article.contentRevision).toBe(1);
@@ -1655,14 +1833,10 @@ describe("FeedsPane & feed query contract", () => {
     const longArt = (
       await platform.listArticles({ status: "all", feedId: longFeedRes.feed.id })
     ).items[0];
-    // Overwrite once via clip? No, create a brand-new long RSS article via createClip with sourceType="rss"
-    const longRssClip = await platform.createClip({
-      url: "https://already-full-mock.example.com/posts/full-article",
-      title: "已经是完整长文的 RSS 条目",
-      sourceType: "rss",
-      contentMarkdown: "完整长文正文内容段落说明架构设计与实现细节。".repeat(35),
-    });
-    const rejectedFull = await platform.fetchArticleFullText(longRssClip.article.id, 1);
+    const longMock = createWebMockPlatformAdapter({ sampleFeedMarkdown: "完整长文正文内容段落说明架构设计与实现细节。".repeat(35) });
+    const longFeed = await longMock.addFeed({ url: "https://long.example.com/rss" });
+    const [longRss] = (await longMock.listArticles({ status: "all", feedId: longFeed.feed.id })).items;
+    const rejectedFull = await longMock.fetchArticleFullText(longRss.id, 1);
     expect(rejectedFull.upgraded).toBe(false);
     expect(rejectedFull.reason).toContain("未比现有正文更完整");
 
@@ -1671,15 +1845,16 @@ describe("FeedsPane & feed query contract", () => {
     await platform.deleteFeed(longFeedRes.feed.id);
     await platform.deleteArticle(rssArt.id);
     await platform.deleteArticle(longArt.id);
-    await platform.deleteArticle(longRssClip.article.id);
   });
 
-  it("App defers auto content swap if user starts selecting after reload starts and preserves rev-1 on star update (P1-B)", async () => {
+  it.each(["manual", "background"])("App preserves selection and rev-1 metadata when the %s update event precedes the response", async (mode) => {
+    const manual = mode === "manual";
     const artV1: ArticleDetail = {
       id: "art-p1b-race",
       canonicalUrl: "https://example.com/p1b-race",
       originalUrl: "https://example.com/p1b-race",
       title: "异步划词保护测试",
+      displayTitle: "异步划词保护测试",
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -1688,6 +1863,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: "版本一摘要文本",
+      displayExcerpt: "版本一摘要文本",
       wordCount: 300,
       readingTimeMin: 2,
       tags: [],
@@ -1695,7 +1871,7 @@ describe("FeedsPane & feed query contract", () => {
       isStarred: false,
       scrollProgress: 0,
       highlightCount: 0,
-      contentMarkdown: "版本一原始正文段落用于测试在途自动重载不打断划词选区。".repeat(12),
+      contentMarkdown: "版本一原始正文段落用于测试在途自动重载不打断划词选区。".repeat(manual ? 24 : 12),
       contentHtml: "",
       contentRevision: 1,
       mediaMap: {},
@@ -1707,6 +1883,9 @@ describe("FeedsPane & feed query contract", () => {
       ...artV1,
       contentRevision: 2,
       excerpt: "版本二全文摘要",
+      displayExcerpt: "版本二全文摘要",
+      displayTitle: "升级后的展示标题",
+      leadImageHash: "cover-v2",
       contentMarkdown: "版本二全新完整正文内容，不应强行打断用户正在进行的划词选区。",
       updatedAt: 3000,
     };
@@ -1750,7 +1929,12 @@ describe("FeedsPane & feed query contract", () => {
       totalSubscribedArticles: 0,
       totalRssArticles: 1,
     });
-    vi.spyOn(platform, "listArticles").mockResolvedValue({
+    const row = (item: ArticleSummary) =>
+      [item.displayTitle, item.displayExcerpt, item.leadImageHash, item.contentRevision].join("|");
+    vi.spyOn(articleList, "ArticleList").mockImplementation(({ items }) =>
+      <div data-list="current">{items.map(row)}</div>);
+    const visibleRow = () => container.querySelector("[data-list]")?.textContent;
+    const list = vi.spyOn(platform, "listArticles").mockResolvedValue({
       items: [artV1],
       nextCursor: null,
       nextOffset: null,
@@ -1767,7 +1951,7 @@ describe("FeedsPane & feed query contract", () => {
       if (id !== artV1.id) return null;
       getArticleCall += 1;
       if (getArticleCall === 1) return artV1;
-      if (getArticleCall === 2) {
+      if (!manual && getArticleCall === 2) {
         return new Promise<ArticleDetail | null>((resolve) => {
           resolveReloadV2 = resolve;
         });
@@ -1779,23 +1963,30 @@ describe("FeedsPane & feed query contract", () => {
       isStarred: patch.isStarred ?? artV2.isStarred,
     }));
 
+    let finishManual!: () => void;
+    const fetchManual = vi.spyOn(platform, "fetchArticleFullText").mockImplementation(
+      () => new Promise((resolve) => {
+        finishManual = () => resolve({ article: artV2, upgraded: true, reason: null, mediaQueuedCount: 0 });
+      })
+    );
     try {
-      await act(async () => {
-        root.render(<App />);
-        await new Promise((r) => setTimeout(r, 40));
-      });
+      // Mount first, then flush the list effect's zero-delay timer.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      act(() => root.render(<App />));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(container.textContent).toContain("版本一原始正文段落");
 
-      // T2: Background rev-2 event fires while idle -> starts in-flight auto reload
-      act(() => {
-        emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
-          articleId: artV1.id,
-          contentRevision: 2,
-        });
+      const announce = () => emitTauriEvent(KUU_EVENTS.ARTICLE_CONTENT_UPDATED, {
+        articleId: artV1.id, contentRevision: 2,
       });
-      expect(getArticleCall).toBe(2);
+      if (manual) {
+        act(() => container.querySelector<HTMLButtonElement>('[title="尝试从原文网页抓取完整正文"]')!.click());
+        expect(fetchManual).toHaveBeenCalledWith(artV1.id, 1);
+      } else {
+        act(announce);
+        expect(getArticleCall).toBe(2);
+      }
 
-      // T3: Before rev-2 resolves, user selects text and opens selection popover!
       const p = container.querySelector('.kuu-prose [data-p-idx="0"]')!;
       const textNode = p.firstChild as Text;
       const range = document.createRange();
@@ -1809,26 +2000,48 @@ describe("FeedsPane & feed query contract", () => {
       });
       expect(container.querySelector(".selection-popover")).not.toBeNull();
 
-      // T4: In-flight auto reload resolves with rev-2 -> MUST defer without replacing rev-1 or wiping popover!
+      if (manual) {
+        act(announce);
+        expect(container.textContent).toContain("完整正文已就绪");
+      }
       await act(async () => {
-        resolveReloadV2(artV2);
-        await new Promise((r) => setTimeout(r, 20));
+        if (manual) finishManual();
+        else resolveReloadV2(artV2);
+        await vi.advanceTimersByTimeAsync(0);
       });
       expect(container.textContent).toContain("版本一原始正文段落");
       expect(container.textContent).not.toContain("版本二全新完整正文内容");
+      expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
       expect(container.querySelector(".selection-popover")).not.toBeNull();
       expect(container.textContent).toContain("完整正文已就绪");
+
+      expect(sel.getRangeAt(0).startContainer).toBe(textNode);
+      expect(sel.getRangeAt(0).endOffset).toBe(8);
+      expect(visibleRow()).toBe(row(artV1));
+      const selected = textNode.data.slice(0, 8);
+      list.mockResolvedValue({ items: [artV2], totalCount: 1, elapsedMs: 1, nextOffset: null, nextCursor: null });
+      await act(async () => {
+        emitTauriEvent(KUU_EVENTS.ARTICLE_CLIPPED, { articleId: artV1.id });
+      });
+      expect(getArticleCall).toBe(manual ? 1 : 2);
+      expect(visibleRow()).toBe(row(artV1));
+      expect(sel.toString()).toBe(selected);
 
       // Clicking star while rev-2 is pending MUST update ONLY star metadata, keeping rev-1正文!
       const starBtn = container.querySelector('button[title="星标"]') as HTMLButtonElement;
       expect(starBtn).not.toBeNull();
       await act(async () => {
         starBtn.click();
-        await new Promise((r) => setTimeout(r, 20));
+        await vi.advanceTimersByTimeAsync(0);
       });
       expect(starBtn.className).toContain("active");
       expect(container.textContent).toContain("版本一原始正文段落");
       expect(container.textContent).not.toContain("版本二全新完整正文内容");
+      expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
+
+      expect(visibleRow()).toBe(row(artV1));
+      expect(sel.toString()).toBe(selected);
+      expect(container.querySelector(".selection-popover")).not.toBeNull();
 
       // Explicit user click on "切换查看" switches to rev-2 immediately!
       const switchBtn = Array.from(container.querySelectorAll("button")).find((b) =>
@@ -1837,9 +2050,12 @@ describe("FeedsPane & feed query contract", () => {
       expect(switchBtn).not.toBeUndefined();
       await act(async () => {
         switchBtn.click();
-        await new Promise((r) => setTimeout(r, 20));
+        await vi.advanceTimersByTimeAsync(0);
       });
       expect(container.textContent).toContain("版本二全新完整正文内容");
+      expect(container.querySelector(".article-title")?.textContent).toBe(artV2.displayTitle);
+      expect(visibleRow()).toBe(row(artV2));
+      expect(sel.isCollapsed).toBe(true);
     } finally {
       window.getSelection()?.removeAllRanges();
       Range.prototype.getBoundingClientRect = origRangeRect;
@@ -1861,12 +2077,13 @@ describe("FeedsPane & feed query contract", () => {
     }
   });
 
-  it("App defers reload when fetchArticleFullTextAuto returns upgraded=false with newer rev and user starts selecting mid-reload (P1-B-2)", async () => {
+  it.each([false, true])("App keeps both surfaces on the selected version during automatic full text (upgraded=%s)", async (upgraded) => {
     const artV1: ArticleDetail = {
       id: "art-p1b2-race",
       canonicalUrl: "https://example.com/p1b2-race",
       originalUrl: "https://example.com/p1b2-race",
       title: "P1-B-2 自动追齐保护测试",
+      displayTitle: "P1-B-2 自动追齐保护测试",
       author: "Kuu",
       siteName: "example.com",
       publishedAt: "2026-12-27",
@@ -1875,6 +2092,7 @@ describe("FeedsPane & feed query contract", () => {
       status: "inbox",
       sourceType: "rss",
       excerpt: "简短摘要",
+      displayExcerpt: "简短摘要",
       wordCount: 30,
       readingTimeMin: 1,
       tags: [],
@@ -1895,6 +2113,8 @@ describe("FeedsPane & feed query contract", () => {
       contentRevision: 2,
       wordCount: 500,
       excerpt: "版本二全文摘要",
+      displayExcerpt: "版本二全文摘要",
+      displayTitle: "升级后的展示标题",
       contentMarkdown: "版本二完整正文内容，不应在划词进行中强制替换。",
       updatedAt: 3000,
     };
@@ -1941,6 +2161,8 @@ describe("FeedsPane & feed query contract", () => {
       totalSubscribedArticles: 0,
       totalRssArticles: 1,
     });
+    vi.spyOn(articleList, "ArticleList").mockImplementation(({ items }) =>
+      <div data-list="current">{items[0]?.displayTitle} / {items[0]?.displayExcerpt}</div>);
     vi.spyOn(platform, "listArticles").mockResolvedValue({
       items: [artV1],
       nextCursor: null,
@@ -1970,25 +2192,20 @@ describe("FeedsPane & feed query contract", () => {
     );
 
     try {
-      await act(async () => {
-        root.render(<App />);
-        await new Promise((r) => setTimeout(r, 40));
-      });
+      // Mount first, then flush the list effect's zero-delay timer.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      act(() => root.render(<App />));
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(container.textContent).toContain("这是一段简短的摘要正文");
 
-      // Auto full-text resolves with upgraded=false but newer rev-2 (background refresh beat it) -> triggers auto reload
-      await act(async () => {
-        resolveAutoFetch({
-          article: artV2,
-          upgraded: false,
-          reason: null,
-          mediaQueuedCount: 0,
-        });
-        await Promise.resolve();
-      });
-      expect(getArticleCall).toBe(2);
+      // A newer revision from a concurrent refresh starts a second detail read.
+      if (!upgraded) {
+        await act(async () => resolveAutoFetch({
+          article: artV2, upgraded, reason: null, mediaQueuedCount: 0,
+        }));
+        expect(getArticleCall).toBe(2);
+      }
 
-      // User starts selecting text BEFORE the auto reload resolves
       const p = container.querySelector('.kuu-prose [data-p-idx="0"]')!;
       const textNode = p.firstChild as Text;
       const range = document.createRange();
@@ -1997,19 +2214,22 @@ describe("FeedsPane & feed query contract", () => {
       const sel = window.getSelection()!;
       sel.removeAllRanges();
       sel.addRange(range);
-      act(() => {
-        p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
-      });
-      expect(container.querySelector(".selection-popover")).not.toBeNull();
-
-      // Reload resolves with rev-2 -> MUST defer without replacing rev-1 or wiping selection!
-      await act(async () => {
-        resolveReloadV2(artV2);
-        await new Promise((r) => setTimeout(r, 20));
-      });
+      if (!upgraded) {
+        act(() => { p.dispatchEvent(new MouseEvent("mouseup", { bubbles: true })); });
+        await act(async () => resolveReloadV2(artV2));
+        expect(container.querySelector(".selection-popover")).not.toBeNull();
+      } else {
+        // Keyboard-only selection before a successful response, without mouseup.
+        await act(async () => resolveAutoFetch({
+          article: artV2, upgraded, reason: null, mediaQueuedCount: 0,
+        }));
+        expect(getArticleCall).toBe(1);
+      }
+      expect(sel.toString()).toBe(textNode.data.slice(0, 8));
+      expect(container.querySelector("[data-list]")?.textContent).toBe(artV1.displayTitle + " / " + artV1.displayExcerpt);
+      expect(container.querySelector(".article-title")?.textContent).toBe(artV1.displayTitle);
       expect(container.textContent).toContain("这是一段简短的摘要正文");
       expect(container.textContent).not.toContain("版本二完整正文内容");
-      expect(container.querySelector(".selection-popover")).not.toBeNull();
       expect(container.textContent).toContain("完整正文已就绪");
     } finally {
       window.getSelection()?.removeAllRanges();

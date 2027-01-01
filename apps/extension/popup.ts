@@ -54,7 +54,7 @@ async function checkDesktopAndDedup(tabUrl: string) {
     const dedup = await chrome.runtime.sendMessage({ type: "KUU_CHECK_URL", url: tabUrl });
     if (dedup?.status === 401) {
       authVerified = false;
-      showBanner("warn", "请在右上角 ⚙ 填入 Kuu 设置中的本地密钥 Token。");
+      showBanner("warn", "请在右上角 ⚙ 填入 Kuu 设置中的配对密钥。");
       settingsPanel.classList.remove("hidden");
       return;
     }
@@ -69,7 +69,7 @@ async function checkDesktopAndDedup(tabUrl: string) {
     if (dedup.data?.exists) {
       showBanner(
         "warn",
-        `该页面已保存在 Kuu（${dedup.data.status || "inbox"}），再次保存会保留已有标签与人工修剪记录。`
+        `此页面已保存。再次剪存会保留原文和批注。`
       );
     } else {
       hideBanner();
@@ -142,7 +142,7 @@ function updateTokenPlaceholder() {
   serverTokenInput.value = "";
   serverTokenInput.placeholder = hasStoredToken
     ? "已配置密钥（留空保持不变，输入新密钥可覆盖）"
-    : "粘贴 X-Kuu-Token";
+    : "粘贴配对密钥";
   clearTokenBtn.style.display = hasStoredToken ? "inline-flex" : "none";
 }
 
@@ -226,15 +226,15 @@ clipBtn.addEventListener("click", async () => {
       if (res.data?.mediaQueueFull) {
         showBanner(
           "warn",
-          `正文已保存，但图片缓存队列已满，部分图片暂未缓存，可稍后重试：${payload.title}`
+          res.data.deduplicated
+            ? "该网址已保存，原文和批注已保留。仅图片下载需要稍后重试。"
+            : "正文已保存，部分图片还没下载，请稍后重试：" + payload.title
         );
-        clipBtn.textContent = "重试缓存";
+        clipBtn.textContent = "重试下载图片";
       } else {
-        const msg = res.data?.preservedUserEdits
-          ? `已保留人工修剪版本：${payload.title}`
-          : res.data?.deduplicated
-            ? `已去重并更新到 Kuu：${payload.title}`
-            : `已保存到 Kuu：${payload.title}`;
+        const msg = res.data?.deduplicated
+          ? "已保存过此页面，原文和批注已保留。"
+          : "已保存到 Kuu：" + payload.title;
         showBanner("ok", msg);
         clipBtn.textContent = "已保存";
       }

@@ -28,6 +28,7 @@ function makeHighlight(id: string, color: HighlightItem["color"], note = ""): Hi
     id,
     articleId: "art-1",
     articleTitle: "测试文章",
+    articleDisplayTitle: "测试文章",
     articleUrl: "https://kuu.local/art-1",
     color,
     quote: `引文内容 ${id}`,
@@ -91,7 +92,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       await new Promise((resolve) => window.setTimeout(resolve, 0));
     });
     const header = container.querySelector(".highlights-header")!;
-    expect(header.querySelector("h2 + div")?.textContent).toBe("共 1 条独立标注（已加载 1 条）");
+    expect(header.querySelector("h2 + div")?.textContent).toBe("共 1 条高亮");
     expect(header.textContent).not.toMatch(/耗时|ms/i);
   });
 
@@ -179,7 +180,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     expect(listSpy.mock.calls.length).toBeGreaterThan(callsBeforeDeleteDone);
     expect(container.textContent).not.toContain("引文内容 hl-amber");
     expect(container.textContent).toContain("引文内容 hl-sage");
-    expect(container.textContent).toContain("共 1 条独立标注");
+    expect(container.textContent).toContain("共 1 条高亮");
   });
 
   it("keeps edited card mounted under active search when user types newer draft while first save is in flight", async () => {
@@ -414,7 +415,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     // Phase C: verify authoritative search list, count, and zero pending requests
     expect(searchResolvers.length).toBe(0);
     expect(container.textContent).toContain("第一版，补充KEY内容");
-    expect(container.textContent).toContain("共 1 条独立标注");
+    expect(container.textContent).toContain("共 1 条高亮");
   });
 
   it("keeps active editor mounted and draft intact across 150-row virtual list when filter moves edited row to deep index or removes it (P1-W1)", async () => {
@@ -494,7 +495,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(container.textContent).toContain("共 150 条独立标注");
+    expect(container.textContent).toContain("共 150 条高亮");
     // hl-100 row itself is virtualized out at index 100, yet the pinned editor MUST stay mounted with intact draft!
     expect(container.textContent).not.toContain("引文内容 hl-99");
     const taAfterAll = container.querySelector("textarea") as HTMLTextAreaElement;
@@ -512,7 +513,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(container.textContent).toContain("共 149 条独立标注");
+    expect(container.textContent).toContain("共 149 条高亮");
     const taAfterSage = container.querySelector("textarea") as HTMLTextAreaElement;
     expect(taAfterSage).not.toBeNull();
     expect(taAfterSage).toBe(ta1);
@@ -686,7 +687,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(container.textContent).toContain("共 3 条独立标注（已加载 3 条）");
+    expect(container.textContent).toContain("共 3 条高亮");
     expect(container.querySelector('[data-pinned-highlight-editor="hl-foreign-amber"]')).not.toBeNull();
 
     const callsBeforeDelete = listSpy.mock.calls.length;
@@ -704,7 +705,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     // 4. Authoritative resync ran and "竹绿" count MUST remain 3 (never decremented to 2)!
     expect(listSpy.mock.calls.length).toBeGreaterThan(callsBeforeDelete);
     expect(container.querySelector('[data-pinned-highlight-editor]')).toBeNull();
-    expect(container.textContent).toContain("共 3 条独立标注（已加载 3 条）");
+    expect(container.textContent).toContain("共 3 条高亮");
     expect(container.textContent).toContain("引文内容 hl-sage-1");
     expect(container.textContent).toContain("引文内容 hl-sage-2");
     expect(container.textContent).toContain("引文内容 hl-sage-3");
@@ -741,7 +742,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       ) : (
         <div>
           <span data-testid="reader-placeholder">阅读原文中</span>
-          <button onClick={() => setView("highlights")}>返回高亮与笔记</button>
+          <button onClick={() => setView("highlights")}>返回高亮与批注</button>
         </div>
       );
     }
@@ -780,7 +781,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
 
     // Return to HighlightsView -> fresh instance remounts with exact unsaved draft intact!
     const backBtn = Array.from(container.querySelectorAll("button")).find(
-      (b) => b.textContent === "返回高亮与笔记"
+      (b) => b.textContent === "返回高亮与批注"
     ) as HTMLButtonElement;
     await act(async () => {
       backBtn.click();
@@ -948,6 +949,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     const hTitleFallback: HighlightItem = {
       ...makeHighlight("hl-like-2", "sage", "普通批注"),
       articleTitle: "Tauri 架构深入指南",
+      articleDisplayTitle: "Tauri 架构深入指南",
     };
     let ftsDeleted = false;
 
@@ -1002,7 +1004,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
     expect(listSpy.mock.calls.length).toBeGreaterThan(callsBeforeDelete);
     expect(container.textContent).not.toContain("包含 Tauri 的批注");
     expect(container.textContent).toContain("Tauri 架构深入指南");
-    expect(container.textContent).toContain("共 1 条独立标注");
+    expect(container.textContent).toContain("共 1 条高亮");
   });
 
   it("never clears Highlight B's persisted draft when an earlier unmounted delete of Highlight A settles late (P1-Y1)", async () => {
@@ -1404,7 +1406,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
 
     expect(listSpy.mock.calls.length).toBeGreaterThan(callsBeforeDelete);
     expect(container.textContent).not.toContain("包含搜索词KEY");
-    expect(container.textContent).toContain("共 0 条独立标注");
+    expect(container.textContent).toContain("共 0 条高亮");
   });
 
   it("locks restored HighlightsView editor read-only during in-flight ReaderView save and never drops newer draft revisions (P1-Z1)", async () => {
@@ -1422,6 +1424,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       canonicalUrl: "https://kuu.local/art-1",
       originalUrl: "https://kuu.local/art-1",
       title: "测试文章",
+      displayTitle: "测试文章",
       author: "Kuu",
       siteName: "Kuu",
       publishedAt: "2026-12-27",
@@ -1430,6 +1433,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       status: "inbox",
       sourceType: "manual",
       excerpt: "测试摘要",
+      displayExcerpt: "测试摘要",
       wordCount: 30,
       readingTimeMin: 1,
       tags: [],
@@ -1722,7 +1726,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
       resyncResolvers.shift()!();
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(container.textContent).toContain("共 0 条独立标注");
+    expect(container.textContent).toContain("共 0 条高亮");
   });
 
   it("immediately closes restored editor and prunes highlights when parent article is deleted via coordinator (P2-Z3)", async () => {
@@ -1769,7 +1773,7 @@ describe("HighlightsView async filter-switch & draft invariants", () => {
 
     expect(container.querySelector("textarea")).toBeNull();
     expect(container.textContent).not.toContain("文章1的批注");
-    expect(container.textContent).toContain("共 0 条独立标注");
+    expect(container.textContent).toContain("共 0 条高亮");
     expect(draftUpdates[draftUpdates.length - 1]).toBeNull();
   });
 });

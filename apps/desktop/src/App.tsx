@@ -1,5 +1,5 @@
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_READER_SETTINGS,
   KUU_EVENTS,
@@ -74,6 +74,7 @@ function buildNavArticleListQuery(
 ): ArticleListQuery | null {
   if (section === "highlights") return null;
   const pagination = {
+    excludeStress: true,
     search: activeSearch || undefined,
     cursor: activeSearch ? null : cursor,
     offset: activeSearch ? (offset ?? 0) : null,
@@ -89,6 +90,62 @@ function buildNavArticleListQuery(
     status: section,
     ...pagination,
   };
+}
+
+function syncContent(rows: ArticleSummary[], fresh: ArticleDetail, pinToReader = false): ArticleSummary[] {
+  const index = rows.findIndex((row) => row.id === fresh.id);
+  if (index < 0) return rows;
+  const revision = rows[index].contentRevision;
+  if (pinToReader ? revision === fresh.contentRevision : revision > fresh.contentRevision) return rows;
+  const { title, displayTitle, excerpt, displayExcerpt, wordCount, readingTimeMin, contentRevision,
+    author, siteName, publishedAt, leadImageHash, updatedAt } = fresh;
+  const next = rows.slice();
+  next[index] = { ...rows[index], title, displayTitle, excerpt, displayExcerpt, wordCount, readingTimeMin,
+    contentRevision, author, siteName, publishedAt, leadImageHash, updatedAt };
+  return next;
+}
+
+export function useReaderSettings() {
+  const [settings, setSettings] = useState<ReaderSettings>(DEFAULT_READER_SETTINGS);
+  const [settingsError, setSettingsError] = useState(false);
+  const confirmed = useRef(DEFAULT_READER_SETTINGS);
+  // Replay only outstanding fields over the last acknowledged snapshot.
+  const pending = useRef(new Set<Partial<ReaderSettings>>());
+  const project = useCallback(() => {
+    const next = { ...confirmed.current };
+    for (const patch of pending.current) Object.assign(next, patch);
+    setSettings(next);
+  }, []);
+  const writes = useRef(Promise.resolve());
+
+  useEffect(() => {
+    let live = true;
+    writes.current = platform.getSettings().then((initial) => {
+      if (!live) return;
+      confirmed.current = initial;
+      project();
+    }).catch(() => { if (live) setSettingsError(true); });
+    return () => { live = false; };
+  }, [project]);
+
+  const handleUpdateSettings = (patch: Partial<ReaderSettings>) => {
+    const request = { ...patch };
+    pending.current.add(request);
+    project();
+    writes.current = writes.current.then(async () => {
+      try {
+        confirmed.current = await platform.updateSettings(request);
+      } catch {
+        setSettingsError(true);
+      } finally {
+        pending.current.delete(request);
+        project();
+      }
+    });
+    return writes.current;
+  };
+
+  return { settings, settingsError, setSettingsError, handleUpdateSettings };
 }
 
 export function App() {
@@ -113,7 +170,7 @@ export function App() {
   const [detailError, setDetailError] = useState<string | null>(null);
   const [deferredClipNotice, setDeferredClipNotice] = useState<{ articleId: string } | null>(null);
   const [pendingFullTextArticleId, setPendingFullTextArticleId] = useState<string | null>(null);
-  const [settings, setSettings] = useState<ReaderSettings>(DEFAULT_READER_SETTINGS);
+  const { settings, settingsError, setSettingsError, handleUpdateSettings } = useReaderSettings();
   const [ingestStatus, setIngestStatus] = useState<IngestServerStatus | null>(null);
   const [highlightsRefreshTick, setHighlightsRefreshTick] = useState(0);
   const [highlightViewDraft, setHighlightViewDraft] = useState<HighlightDraftState | null>(null);
@@ -169,11 +226,16 @@ export function App() {
   const isSuspendedRef = useRef(false);
   const dirtyWhileSuspendedRef = useRef(false);
   const lastScrollTopRef = useRef(0);
+  const rememberScroll = useCallback((top: number) => { lastScrollTopRef.current = top; }, []);
 
   navRef.current = nav;
   selectedFeedScopeRef.current = selectedFeedScope;
   searchRef.current = search;
-  articlesRef.current = articles;
+  // All refreshes (including star/status changes) may return a newer version
+  // while the reader is still showing the old body. Keep the row in step.
+  const visibleArticles = useMemo(() => readerState
+    ? syncContent(articles, readerState.article, true) : articles, [articles, readerState]);
+  articlesRef.current = visibleArticles;
   selectedArticleIdRef.current = selectedArticleId;
   readerStateRef.current = readerState;
   highlightViewDraftRef.current = highlightViewDraft;
@@ -195,7 +257,13 @@ export function App() {
   }, []);
 
   const shouldDeferAutoContentSwap = useCallback((): boolean => {
+    // Keyboard selection may not have produced a mouseup or a popover.
+    const selection = window.getSelection();
+    const prose = document.querySelector(".kuu-prose");
+    const selecting = selection && !selection.isCollapsed && prose &&
+      (prose.contains(selection.anchorNode) || prose.contains(selection.focusNode));
     return (
+      Boolean(selecting) ||
       hasActiveNoteEditorRef.current ||
       hasActiveReadingInteractionRef.current ||
       lastScrollTopRef.current > 120
@@ -299,7 +367,6 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    platform.getSettings().then(setSettings).catch(console.error);
     platform.getIngestStatus().then(setIngestStatus).catch(console.error);
     void fetchFeeds();
   }, [fetchFeeds]);
@@ -668,30 +735,9 @@ export function App() {
           mountedNow &&
           mountedNow.article.id === finalDetail.id &&
           finalDetail.contentRevision > mountedNow.article.contentRevision &&
-          shouldDeferAutoContentSwap()
+          (pendingContentUpgradeRef.current?.articleId === finalDetail.id || shouldDeferAutoContentSwap())
         ) {
           recordPendingContentUpgrade(finalDetail.id, finalDetail.contentRevision);
-          setArticles((prev) =>
-            prev.some(
-              (a) =>
-                a.id === finalDetail.id &&
-                (a.excerpt !== finalDetail.excerpt ||
-                  a.wordCount !== finalDetail.wordCount ||
-                  a.readingTimeMin !== finalDetail.readingTimeMin)
-            )
-              ? prev.map((a) =>
-                  a.id === finalDetail.id
-                    ? {
-                        ...a,
-                        excerpt: finalDetail.excerpt,
-                        wordCount: finalDetail.wordCount,
-                        readingTimeMin: finalDetail.readingTimeMin,
-                        updatedAt: finalDetail.updatedAt,
-                      }
-                    : a
-                )
-              : prev
-          );
           return;
         }
 
@@ -706,27 +752,7 @@ export function App() {
 
         setDetailError(null);
         setReaderState({ article: finalDetail, highlights: allHighlights });
-        setArticles((prev) =>
-          prev.some(
-            (a) =>
-              a.id === finalDetail.id &&
-              (a.excerpt !== finalDetail.excerpt ||
-                a.wordCount !== finalDetail.wordCount ||
-                a.readingTimeMin !== finalDetail.readingTimeMin)
-          )
-            ? prev.map((a) =>
-                a.id === finalDetail.id
-                  ? {
-                      ...a,
-                      excerpt: finalDetail.excerpt,
-                      wordCount: finalDetail.wordCount,
-                      readingTimeMin: finalDetail.readingTimeMin,
-                      updatedAt: finalDetail.updatedAt,
-                    }
-                  : a
-              )
-            : prev
-        );
+        setArticles((prev) => syncContent(prev, finalDetail));
       } catch (err) {
         console.error("[kuu] loadArticle failed:", err);
         if (
@@ -777,17 +803,14 @@ export function App() {
         fetchArticlesRef.current({ cursor: null, offset: 0, append: false });
         const clippedId = event.payload?.articleId;
         if (clippedId) {
-          // Never interrupt an active annotation editor with an unsolicited article switch or reload
-          if (hasActiveNoteEditorRef.current) {
+          // A legacy duplicate event must never remount the current body.
+          if (selectedArticleIdRef.current === clippedId) return;
+          if (pendingContentUpgradeRef.current || shouldDeferAutoContentSwap()) {
             setDeferredClipNotice({ articleId: clippedId });
             return;
           }
           setDeferredClipNotice(null);
-          if (selectedArticleIdRef.current === clippedId) {
-            loadArticleAndHighlights(clippedId);
-          } else {
-            setSelectedArticleId(clippedId);
-          }
+          setSelectedArticleId(clippedId);
         }
       })
     );
@@ -819,6 +842,7 @@ export function App() {
               pendingMediaRef.current = media;
               return;
             }
+            if (media.contentRevision < mounted.article.contentRevision) return;
             if (media.contentRevision === mounted.article.contentRevision) {
               pendingMediaRef.current = null;
               setReaderState((prev) => {
@@ -841,7 +865,7 @@ export function App() {
                   },
                 };
               });
-            } else if (!shouldDeferAutoContentSwap()) {
+            } else if (pendingContentUpgradeRef.current?.articleId !== readyId && !shouldDeferAutoContentSwap()) {
               pendingContentUpgradeRef.current = null;
               setPendingFullTextArticleId(null);
               void loadArticleAndHighlights(readyId, 0, { isAutoRefresh: true });
@@ -875,24 +899,12 @@ export function App() {
             void platform
               .getArticle(updatedId)
               .then((fresh) => {
-                if (!fresh || isSuspendedRef.current) return;
+                if (!fresh || isSuspendedRef.current || selectedArticleIdRef.current === updatedId) return;
                 const latestRev = latestKnownRevisionRef.current.get(updatedId) ?? 0;
                 if (fresh.contentRevision < latestRev) return;
                 recordKnownRevision(updatedId, fresh.contentRevision);
                 articleListWriteSeqRef.current += 1;
-                setArticles((prev) =>
-                  prev.map((a) =>
-                    a.id === updatedId
-                      ? {
-                          ...a,
-                          excerpt: fresh.excerpt,
-                          wordCount: fresh.wordCount,
-                          readingTimeMin: fresh.readingTimeMin,
-                          updatedAt: fresh.updatedAt,
-                        }
-                      : a
-                  )
-                );
+                setArticles((prev) => syncContent(prev, fresh));
               })
               .catch(() => {});
           }
@@ -902,7 +914,7 @@ export function App() {
         if (!mounted || mounted.article.id !== updatedId) return;
         if (newRevision <= mounted.article.contentRevision) return;
 
-        if (shouldDeferAutoContentSwap()) {
+        if (pendingContentUpgradeRef.current?.articleId === updatedId || shouldDeferAutoContentSwap()) {
           recordPendingContentUpgrade(updatedId, newRevision);
           return;
         }
@@ -1029,12 +1041,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const handleUpdateSettings = async (patch: Partial<ReaderSettings>) => {
-    setSettings((prev) => ({ ...prev, ...patch }));
-    const updated = await platform.updateSettings(patch);
-    setSettings(updated);
-  };
-
   const handleUpdateArticle = async (patch: {
     status?: "inbox" | "library" | "archive" | "trash";
     isStarred?: boolean;
@@ -1073,7 +1079,6 @@ export function App() {
               ...prev.article,
               status: updated.status,
               isStarred: updated.isStarred,
-              title: updated.title,
               tags: updated.tags,
               scrollProgress: updated.scrollProgress,
               updatedAt: updated.updatedAt,
@@ -1170,9 +1175,11 @@ export function App() {
         bumpArticleDetailVersion(articleId);
         articleListWriteSeqRef.current += 1;
         if (!isSuspendedRef.current && selectedArticleIdRef.current === articleId) {
-          const deferSwap = !allowImmediateSwapWhenInteractive && shouldDeferAutoContentSwap();
+          const deferSwap = pendingContentUpgradeRef.current?.articleId === articleId ||
+            (!allowImmediateSwapWhenInteractive && shouldDeferAutoContentSwap());
           if (deferSwap) {
             recordPendingContentUpgrade(articleId, result.article.contentRevision);
+            return result;
           } else if (result.upgraded) {
             pendingContentUpgradeRef.current = null;
             setPendingFullTextArticleId(null);
@@ -1187,23 +1194,13 @@ export function App() {
             void loadArticleAndHighlights(articleId, 0, {
               isAutoRefresh: !allowImmediateSwapWhenInteractive,
             });
+            return result;
           } else {
             recordPendingContentUpgrade(articleId, result.article.contentRevision);
+            return result;
           }
         }
-        setArticles((prev) =>
-          prev.map((a) =>
-            a.id === articleId
-              ? {
-                  ...a,
-                  excerpt: result.article.excerpt,
-                  wordCount: result.article.wordCount,
-                  readingTimeMin: result.article.readingTimeMin,
-                  updatedAt: result.article.updatedAt,
-                }
-              : a
-          )
-        );
+        setArticles((prev) => syncContent(prev, result.article));
       }
       return result;
     },
@@ -1422,8 +1419,10 @@ export function App() {
                 onExportOpml={handleExportOpml}
               />
               <ArticleList
+                section={nav}
+                rssOnly={selectedFeedScope === "all_rss"}
                 embedded
-                items={articles}
+                items={visibleArticles}
                 totalCount={totalArticles}
                 selectedId={selectedArticleId}
                 search={search}
@@ -1444,7 +1443,8 @@ export function App() {
             </div>
           ) : !focusMode ? (
             <ArticleList
-              items={articles}
+              section={nav}
+              items={visibleArticles}
               totalCount={totalArticles}
               selectedId={selectedArticleId}
               search={search}
@@ -1520,9 +1520,7 @@ export function App() {
             jumpTarget={jumpTarget}
             restoreScrollTop={restoreScrollTop}
             onConsumeRestoreScroll={() => setRestoreScrollTop(null)}
-            onScrollTopChange={(top) => {
-              lastScrollTopRef.current = top;
-            }}
+            onScrollTopChange={rememberScroll}
             onClearJump={() => setJumpTarget(null)}
             onToggleFocus={() => setFocusMode((v) => !v)}
             onUpdateSettings={handleUpdateSettings}
@@ -1538,11 +1536,13 @@ export function App() {
         </>
       )}
 
+      {settingsError && (
+        <button className="btn" role="alert" style={{position: "fixed", bottom: 20, right: 20, zIndex: 999}}
+          onClick={() => setSettingsError(false)}>阅读设置未能同步，已保留上次设置。关闭</button>
+      )}
       {showSettings && (
         <SettingsModal
-          settings={settings}
           ingestStatus={ingestStatus}
-          onUpdateSettings={handleUpdateSettings}
           onClose={() => setShowSettings(false)}
         />
       )}

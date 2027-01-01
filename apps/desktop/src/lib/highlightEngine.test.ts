@@ -14,6 +14,7 @@ import { renderArticleMarkdown } from "./markdownRenderer.js";
 function makeHighlight(overrides: Partial<HighlightItem>): HighlightItem {
   return {
     id: "h1",
+    articleDisplayTitle: "测试文章",
     articleId: "a1",
     color: "amber",
     quote: "本地优先阅读器",

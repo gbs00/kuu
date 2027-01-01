@@ -1857,8 +1857,8 @@ impl RssService {
         }
 
         // P1-5: Notify open reader views so stale revision can safely sync without waiting for images.
-        self.emit_article_content_updated(&article_id, outcome.article.content_revision);
-        Ok(Some((outcome.article.content_revision, urls)))
+        self.emit_article_content_updated(&article_id, outcome.article.summary.content_revision);
+        Ok(Some((outcome.article.summary.content_revision, urls)))
     }
 
     /// Foreground manual full-text fetch triggered by the user. Still supports unsubscribed RSS articles.
@@ -1897,7 +1897,7 @@ impl RssService {
         } else if meta.user_edited {
             Some("文章已包含用户编辑，已保留现有正文")
         } else if meta.highlight_count > 0 {
-            Some("当前文章已有高亮，为保护锚点位置已锁定原文")
+            Some("已有高亮，已保留原文")
         } else if meta.content_revision != expected_content_revision {
             Some("文章正文版本已变化，请刷新后重试")
         } else {
@@ -2072,11 +2072,11 @@ impl RssService {
 
         let mut media_queued_count = 0usize;
         if outcome.upgraded {
-            self.emit_article_content_updated(&article_id, outcome.article.content_revision);
+            self.emit_article_content_updated(&article_id, outcome.article.summary.content_revision);
             if !urls.is_empty() {
                 let (res, count) = self.media_queue.enqueue_clip_with_count(ImageJob {
                     article_id,
-                    expected_content_revision: outcome.article.content_revision,
+                    expected_content_revision: outcome.article.summary.content_revision,
                     urls,
                     kind: MediaJobKind::Manual,
                 });
@@ -2809,11 +2809,7 @@ fn convert_feed_entry(
         (md, converted.image_urls)
     };
 
-    let excerpt: String = content_markdown
-        .chars()
-        .filter(|c| !matches!(c, '#' | '*' | '`' | '>' | '\n' | '\r'))
-        .take(220)
-        .collect();
+    let excerpt = crate::db::build_excerpt(&content_markdown, None);
 
     let site_name = if !feed_title.trim().is_empty() {
         Some(truncate_chars(feed_title, MAX_FEED_TITLE_CHARS))
@@ -7389,7 +7385,7 @@ mod tests {
         // Spawn 4 manual hold jobs to occupy all 4 worker permits deterministically
         for i in 0..4usize {
             let clip = db
-                .upsert_clip(crate::models::ClipPayload {
+                .upsert_clip(crate::db::ClipOrigin::Browser, crate::models::ClipPayload {
                     url: format!("{origin}/hold-doc-{i}"),
                     title: format!("Hold {i}"),
                     author: None,
@@ -7774,7 +7770,7 @@ mod tests {
             .unwrap();
         assert_eq!(arts1.items.len(), 1);
         let art1 = db.get_article(arts1.items[0].id.clone()).await.unwrap().unwrap();
-        assert_eq!(art1.content_revision, 1);
+        assert_eq!(art1.summary.content_revision, 1);
         assert!(art1.content_markdown.contains("短摘要A"));
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -8204,7 +8200,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
-                .content_revision,
+                .summary.content_revision,
             1
         );
 
@@ -8228,7 +8224,7 @@ mod tests {
         for item in &page_before.items {
             let art = db.get_article(item.id.clone()).await.unwrap().unwrap();
             assert_eq!(
-                art.content_revision, 2,
+                art.summary.content_revision, 2,
                 "Existing rev-1 summary article should be backfilled to rev 2"
             );
             assert!(art.content_markdown.contains("完整抓取回来的长文正文内容"));
@@ -8374,7 +8370,7 @@ mod tests {
             .unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let upgraded = db.get_article(target_id).await.unwrap().unwrap();
-        assert_eq!(upgraded.content_revision, 2);
+        assert_eq!(upgraded.summary.content_revision, 2);
         assert!(upgraded.content_markdown.contains("第四十二篇存量文章"));
     }
 
@@ -8496,7 +8492,7 @@ mod tests {
         // Occupy all 4 media worker permits BEFORE calling reader auto full-text so its AutoRss image stays queued
         for i in 0..4 {
             let clip = db
-                .upsert_clip(crate::models::ClipPayload {
+                .upsert_clip(crate::db::ClipOrigin::Browser, crate::models::ClipPayload {
                     url: format!("{origin}/hold-art/{i}"),
                     title: format!("Hold {i}"),
                     author: None,
@@ -8729,7 +8725,7 @@ done
         );
         let kept = db.get_article(art_nav).await.unwrap().unwrap();
         assert_eq!(kept.content_markdown, "短摘要");
-        assert_eq!(kept.content_revision, 1);
+        assert_eq!(kept.summary.content_revision, 1);
 
         // 4. P1-1: Pure 12-item <ul><li><a> link-directory page (even with a 200-char <footer><p>
         // disclaimer that MarkdownConverter strips) MUST be rejected by Rust quality gate.
@@ -9239,7 +9235,7 @@ done
             .await
             .unwrap();
         assert!(res.upgraded, "Large inline-image HTML must upgrade cleanly");
-        assert_eq!(res.article.content_revision, 2);
+        assert_eq!(res.article.summary.content_revision, 2);
         assert!(res.article.content_markdown.contains("原子写入本地媒体库"));
         assert!(
             res.article

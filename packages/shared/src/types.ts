@@ -33,6 +33,9 @@ export interface ClipPayload {
 }
 
 export interface ArticleSummary {
+  readonly displayTitle: string;
+  readonly displayExcerpt: string;
+  contentRevision: number;
   id: string;
   canonicalUrl: string;
   originalUrl: string;
@@ -57,7 +60,6 @@ export interface ArticleSummary {
 export interface ArticleDetail extends ArticleSummary {
   contentMarkdown: string;
   contentHtml: string;
-  contentRevision: number;
   mediaMap: Record<string, MediaAssetRef>;
   obsidianArticlePath: string | null;
   obsidianNotesPath: string | null;
@@ -79,6 +81,7 @@ export interface HighlightItem {
   id: string;
   articleId: string;
   articleTitle?: string;
+  readonly articleDisplayTitle: string;
   articleUrl?: string;
   color: HighlightColor;
   quote: string;
@@ -336,7 +339,7 @@ export interface PlatformAdapter {
   getArticle(id: string): Promise<ArticleDetail | null>;
   getArticleMedia(id: string): Promise<ArticleMediaResponse | null>;
   createClip(
-    payload: ClipPayload & { forceOverwrite?: boolean }
+    payload: ClipPayload
   ): Promise<{ article: ArticleDetail; deduplicated: boolean; preservedUserEdits?: boolean }>;
   updateArticle(
     id: string,

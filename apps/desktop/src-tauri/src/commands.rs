@@ -1,15 +1,15 @@
 use crate::db::Database;
+#[cfg(debug_assertions)]
+use crate::models::{FtsBenchResult, StressSeedResult, WriteBurstResult};
 use crate::media::{
-    sanitize_image_candidate_urls, ImageJob, MediaCacheQueue, MediaJobKind,
-    MAX_CLIP_IMAGES_PER_ARTICLE,
+    ImageJob, MediaCacheQueue, MediaJobKind,
 };
 use crate::models::{
     AddFeedInput, AddFeedResponse, ArticleDetail, ArticleListPage, ArticleListQuery,
     ArticleMediaResponse, ClipPayload, ClipResponse, CreateHighlightInput, FeedItem,
-    FeedRefreshResult, FtsBenchResult, FullTextFetchResult, HighlightItem, HighlightListPage,
+    FeedRefreshResult, FullTextFetchResult, HighlightItem, HighlightListPage,
     HighlightListQuery, IngestServerStatus, OpmlImportResult, PicGoHealthStatus, ReaderSettings,
-    RssStats, StressSeedResult, UpdateArticlePatch, UpdateFeedPatch, UpdateHighlightInput,
-    WriteBurstResult,
+    RssStats, UpdateArticlePatch, UpdateFeedPatch, UpdateHighlightInput,
 };
 use crate::picgo::check_picgo_health;
 use crate::rss::RssService;
@@ -65,6 +65,9 @@ fn validate_external_open_url(raw: &str) -> Result<String, String> {
         return Err("无效的外部链接长度".to_string());
     }
     let parsed = url::Url::parse(trimmed).map_err(|e| format!("无效的链接地址：{e}"))?;
+    if crate::url_norm::is_internal_source(&parsed) {
+        return Err("不能打开内部剪存地址".into());
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("仅允许在系统浏览器打开 http / https 链接".to_string());
     }
@@ -140,19 +143,20 @@ pub async fn create_clip(
     state: State<'_, AppState>,
     payload: ClipPayload,
 ) -> Result<ClipResponse, String> {
-    let raw_urls: Vec<String> = payload
-        .images
-        .as_ref()
-        .map(|imgs| imgs.iter().map(|c| c.original_url.clone()).collect())
-        .unwrap_or_default();
-    let image_urls = sanitize_image_candidate_urls(&raw_urls, MAX_CLIP_IMAGES_PER_ARTICLE);
-    let res = state.db.upsert_clip(payload).await?;
-    if !image_urls.is_empty() && !res.preserved_user_edits {
+    let res = state
+        .db
+        .upsert_clip(crate::db::ClipOrigin::Manual, payload)
+        .await?;
+    if !res.queue_urls.is_empty() {
         let _ = state.media_queue.enqueue_clip(ImageJob {
             article_id: res.article.summary.id.clone(),
-            expected_content_revision: res.article.content_revision,
-            urls: image_urls,
-            kind: MediaJobKind::Manual,
+            expected_content_revision: res.article.summary.content_revision,
+            urls: res.queue_urls.clone(),
+            kind: if res.deduplicated {
+                MediaJobKind::ManualRetry
+            } else {
+                MediaJobKind::Manual
+            },
         });
     }
     Ok(res)
@@ -249,11 +253,13 @@ pub async fn check_picgo(
     Ok(check_picgo_health(&target).await)
 }
 
+#[cfg(debug_assertions)]
 #[tauri::command]
 pub async fn seed_stress_dataset(state: State<'_, AppState>) -> Result<StressSeedResult, String> {
     state.db.seed_stress_dataset().await
 }
 
+#[cfg(debug_assertions)]
 #[tauri::command]
 pub async fn clear_stress_dataset(
     state: State<'_, AppState>,
@@ -262,11 +268,13 @@ pub async fn clear_stress_dataset(
     Ok(serde_json::json!({ "removedArticles": removed }))
 }
 
+#[cfg(debug_assertions)]
 #[tauri::command]
 pub async fn run_fts_benchmark(state: State<'_, AppState>) -> Result<FtsBenchResult, String> {
     state.db.run_fts_benchmark().await
 }
 
+#[cfg(debug_assertions)]
 #[tauri::command]
 pub async fn run_write_burst_benchmark(
     state: State<'_, AppState>,
@@ -385,6 +393,8 @@ mod tests {
             "",
             "file:///etc/passwd",
             "javascript:alert(1)",
+            "kuu-local:manual/id",
+            "https://NOTES.KUU.local./12345/?utm_campaign=abc",
             "smb://127.0.0.1/share",
             "mailto:test@example.com",
             "-a Safari https://example.com",

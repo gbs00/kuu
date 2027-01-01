@@ -23,6 +23,7 @@ function makeArticle(id = "art-1", overrides: Partial<ArticleDetail> = {}): Arti
     canonicalUrl: `https://kuu.local/${id}`,
     originalUrl: `https://kuu.local/${id}`,
     title: "测试文章",
+    displayTitle: "测试文章",
     author: "Kuu",
     siteName: "kuu.local",
     publishedAt: "2026-12-27",
@@ -31,6 +32,7 @@ function makeArticle(id = "art-1", overrides: Partial<ArticleDetail> = {}): Arti
     status: "inbox",
     sourceType: "manual",
     excerpt: "测试摘要",
+    displayExcerpt: "测试摘要",
     wordCount: 50,
     readingTimeMin: 1,
     tags: [],
@@ -52,6 +54,7 @@ function makeArticle(id = "art-1", overrides: Partial<ArticleDetail> = {}): Arti
 function makeHighlight(overrides: Partial<HighlightItem>): HighlightItem {
   return {
     id: "hl-1",
+    articleDisplayTitle: "测试文章",
     articleId: "art-1",
     color: "amber",
     quote: "本地优先阅读器",
@@ -127,6 +130,7 @@ describe("ReaderView async highlight & selection invariants", () => {
   });
 
   afterEach(() => {
+    Reflect.deleteProperty(navigator, "clipboard");
     act(() => {
       root.unmount();
     });
@@ -162,9 +166,9 @@ describe("ReaderView async highlight & selection invariants", () => {
 
     function renderReader(
       initial: HighlightItem[] = [],
-      hooks: { beforeUpdate?: () => Promise<void>; beforeCreate?: () => Promise<void> } = {}
+      hooks: { beforeUpdate?: () => Promise<void>; beforeCreate?: () => Promise<void>; article?: ArticleDetail } = {}
     ) {
-      const article = makeArticle();
+      const article = hooks.article ?? makeArticle();
       function Reader() {
         const [highlights, setHighlights] = useState(initial);
         return (
@@ -229,6 +233,194 @@ describe("ReaderView async highlight & selection invariants", () => {
     function layerQuotes(name: string) {
       return Array.from(layers.get(`kuu-hl-${name}`) ?? [], (range) => range.toString());
     }
+
+    it("uses only the raw title for H1 removal and keeps local notes free of source links", () => {
+      renderReader([], { article: makeArticle("local", {
+        title: "无标题文章", displayTitle: "首段标题", contentMarkdown: "# 首段标题\n\n段落",
+        originalUrl: "https://notes.kuu.local/123456789", publishedAt: null, status: "archive",
+      }) });
+      expect(container.querySelector(".article-title")?.textContent).toBe("首段标题");
+      expect(container.querySelector(".kuu-prose h1")?.textContent).toBe("首段标题");
+      expect(container.querySelector(".article-byline a")).toBeNull();
+      expect(container.querySelector(".article-byline")?.textContent).toContain("剪存于");
+      expect(container.querySelector('.reader-topbar .active[title="移回暂存箱"]')).not.toBeNull();
+      const toc = container.querySelector<HTMLButtonElement>('[title="大纲目录"]')!;
+      expect(toc.disabled).toBe(false);
+      expect(container.querySelector(".toc-heading-btn")).toBeNull();
+      act(() => toc.click());
+      expect(container.querySelector(".toc-heading-btn")).not.toBeNull();
+    });
+
+    it("keeps selection on clipboard rejection and includes notes only for exact resolved offsets", async () => {
+      const writeText = vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      const p = renderReader([makeHighlight({ note: "精确批注" })]);
+      const copy = () => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click();
+      selectQuote(p);
+      await act(async () => copy());
+      expect(container.textContent).toContain("复制失败");
+      expect(window.getSelection()?.toString()).toBe("本地优先阅读器");
+      expect(writeText.mock.calls[0][0]).toContain("精确批注");
+      await act(async () => copy());
+      expectFinalState("amber");
+      selectQuote(p, 6, 12);
+      await act(async () => copy());
+      expect(writeText.mock.calls[2][0]).not.toContain("精确批注");
+    });
+
+    it("copies into an unnumbered h5 without attaching the preceding private note", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      const article = makeArticle("art-1", { contentMarkdown: "正文甲乙\n\n##### 下一节" });
+      const p = renderReader([makeHighlight({
+        quote: "甲乙", startOffset: 2, endOffset: 4, note: "私人批注",
+      })], { article });
+      const heading = container.querySelector(".kuu-prose h5")!;
+      expect(heading.hasAttribute("data-p-idx")).toBe(false);
+      const copy = () => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click();
+      selectTextInBlock(p, 2, 4);
+      window.getSelection()!.getRangeAt(0).setEnd(heading.firstChild!, 1);
+      act(() => { heading.dispatchEvent(new MouseEvent("mouseup", { bubbles: true })); });
+      await act(async () => copy());
+      const expanded = writeText.mock.calls[0][0];
+      expect(expanded).toMatch(/甲乙[\s>]*下/);
+      expect(expanded).toContain("测试文章");
+      expect(expanded).not.toContain("私人批注");
+
+      selectQuote(p, 2, 4);
+      await act(async () => copy());
+      expect(writeText.mock.calls[1][0]).toContain("批注：私人批注");
+    });
+
+    it("omits the note after extending the live selection backwards into an unnumbered h6", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      const article = makeArticle("art-1", { contentMarkdown: "###### 上一节\n\n甲乙正文" });
+      const p = renderReader([makeHighlight({
+        quote: "甲乙", startOffset: 0, endOffset: 2, note: "私人批注",
+      })], { article });
+      selectQuote(p, 0, 2);
+      const heading = container.querySelector(".kuu-prose h6")!;
+      window.getSelection()!.setBaseAndExtent(p.firstChild!, 2, heading.firstChild!, 0);
+      await act(async () => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click());
+      const copied = writeText.mock.calls[0][0];
+      expect(copied).toMatch(/上一节[\s>]*甲乙/);
+      expect(copied).toContain("测试文章");
+      expect(copied).not.toContain("私人批注");
+    });
+
+    it("resolves prose child boundaries and checks the live highlight text before copying notes", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      const article = makeArticle("art-1", { contentMarkdown: "甲乙\n\n##### 下一节" });
+      const p = renderReader([makeHighlight({
+        quote: "甲乙", startOffset: 0, endOffset: 2, note: "私人批注",
+      })], { article });
+      const copy = () => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click();
+      selectQuote(p, 0, 2);
+      window.getSelection()!.getRangeAt(0).selectNode(p);
+      await act(async () => copy());
+      expect(writeText.mock.calls[0][0]).toContain("私人批注");
+
+      selectQuote(p, 0, 2);
+      window.getSelection()!.getRangeAt(0).setEndAfter(container.querySelector(".kuu-prose h5")!);
+      await act(async () => copy());
+      expect(writeText.mock.calls[1][0]).toContain("下一节");
+      expect(writeText.mock.calls[1][0]).not.toContain("私人批注");
+
+      // A live DOM range can drift independently of the cached offsets.
+      selectQuote(p, 0, 2);
+      const [resolved] = layers.get("kuu-hl-amber")!;
+      resolved.setEnd(p.firstChild!, 1);
+      await act(async () => copy());
+      expect(writeText.mock.calls[2][0]).toContain("甲乙");
+      expect(writeText.mock.calls[2][0]).not.toContain("私人批注");
+    });
+
+    it("omits private notes when two restored highlights match the exact same range", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      selectQuote(renderReader([
+        makeHighlight({ id: "first", note: "私人甲" }),
+        makeHighlight({ id: "second", note: "私人乙" }),
+      ]));
+      await act(async () => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click());
+      const copied = writeText.mock.calls[0][0];
+      expect(copied).toContain("本地优先阅读器");
+      expect(copied).toContain("测试文章");
+      expect(copied).not.toMatch(/私人|批注/);
+    });
+
+    it("omits both private notes when copying a clicked ambiguous highlight", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      clickHighlight(renderReader([
+        makeHighlight({ id: "first", note: "私人甲" }),
+        makeHighlight({ id: "second", note: "私人乙" }),
+      ]));
+      await act(async () => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click());
+      const copied = writeText.mock.calls[0][0];
+      expect(copied).toContain("本地优先阅读器");
+      expect(copied).toContain("测试文章");
+      expect(copied).not.toMatch(/私人|批注/);
+    });
+
+    it("copies the current keyboard selection without a stale whole-highlight note", async () => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      selectQuote(renderReader([makeHighlight({ note: "私人批注" })]));
+      const range = window.getSelection()!.getRangeAt(0);
+      range.setEnd(range.endContainer, range.endOffset - 1);
+      await act(async () => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click());
+      expect(writeText.mock.calls[0][0]).toContain("本地优先阅读");
+      expect(writeText.mock.calls[0][0]).not.toMatch(/阅读器|私人|批注/);
+    });
+
+    it("preserves a live range adjusted by keyboard during clipboard writes", async () => {
+      let done!: () => void;
+      const writeText = vi.fn(() => new Promise<void>((resolve) => { done = resolve; }));
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      selectQuote(renderReader());
+      act(() => container.querySelector<HTMLButtonElement>('[title="复制 Markdown 引用"]')!.click());
+      const range = window.getSelection()!.getRangeAt(0);
+      range.setEnd(range.endContainer, range.endOffset - 1);
+      await act(async () => done());
+      expect(window.getSelection()?.toString()).toBe("本地优先阅读");
+    });
+
+    it("keeps a legacy manual link inert in prose and explains the installed Kai font", () => {
+      const originalUrl = "https://NOTES.kuu.local./12345/?utm_source=x";
+      renderReader([], { article: makeArticle("legacy", { originalUrl,
+        contentMarkdown: "[内部](" + originalUrl + ") [外部](https://example.org/)" }) });
+      expect(container.querySelector(".article-byline a")).toBeNull();
+      expect(Array.from(container.querySelectorAll(".kuu-prose a[href]"), (a) => a.textContent)).toEqual(["外部"]);
+      act(() => container.querySelector<HTMLButtonElement>('[title="纸张与排版设置"]')!.click());
+      expect(container.querySelector('[title*="优先使用已安装的霞鹜文楷"]')).not.toBeNull();
+    });
+
+    it("synchronizes the dim threshold across renders and restores wide margin notes", () => {
+      let resize!: () => void;
+      const media = { matches: true, addEventListener: (_: string, cb: () => void) => { resize = cb; }, removeEventListener: vi.fn() };
+      vi.stubGlobal("matchMedia", vi.fn().mockReturnValue(media));
+      renderReader([makeHighlight({ note: "已有批注" })]);
+      expect(window.matchMedia).toHaveBeenCalledWith("(max-width: 1180px)");
+      const scroll = container.querySelector(".reader-scroll-container")!;
+      const topbar = container.querySelector(".reader-topbar")!;
+      const move = (top: number) => act(() => { scroll.scrollTop = top; scroll.dispatchEvent(new Event("scroll")); });
+      move(192);
+      expect(topbar.classList.contains("dimmed")).toBe(false);
+      move(193);
+      act(() => container.querySelector<HTMLButtonElement>('[title="纸张与排版设置"]')!.click());
+      expect(topbar.classList.contains("dimmed")).toBe(true);
+      const toggle = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')).at(-1)!;
+      expect(toggle.disabled && !toggle.checked).toBe(true);
+      expect(container.querySelector(".margin-rail")).toBeNull();
+      act(() => { media.matches = false; resize(); });
+      expect(!toggle.disabled && toggle.checked).toBe(true);
+      expect(container.querySelector(".margin-rail")).not.toBeNull();
+      move(0);
+      expect(topbar.classList.contains("dimmed")).toBe(false);
+    });
 
     it.each(["scroll", "Escape"])("clears a real prose range on %s", (action) => {
       selectQuote(renderReader([makeHighlight({})]));
@@ -402,6 +594,8 @@ describe("ReaderView async highlight & selection invariants", () => {
     });
 
     it.each(["color", "scroll", "copy"])("dismisses the clicked toolbar and overlay on %s", async (action) => {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
       clickHighlight(renderReader([makeHighlight({ note: "已有批注" })]));
       await act(async () => {
         if (action === "scroll") {
@@ -411,6 +605,7 @@ describe("ReaderView async highlight & selection invariants", () => {
           container.querySelector<HTMLButtonElement>(selector)!.click();
         }
       });
+      if (action === "copy") expect(writeText).toHaveBeenCalledWith(expect.stringContaining("批注：已有批注"));
       expectFinalState(action === "color" ? "sky" : "amber");
     });
 
@@ -1151,7 +1346,7 @@ describe("ReaderView async highlight & selection invariants", () => {
     ) as HTMLButtonElement;
     expect(lockedBtn).not.toBeUndefined();
     expect(lockedBtn.disabled).toBe(true);
-    expect(lockedBtn.title).toContain("当前文章已有高亮，为保护锚点位置已锁定原文");
+    expect(lockedBtn.title).toContain("已有高亮，已保留原文");
     act(() => {
       lockedBtn.click();
     });

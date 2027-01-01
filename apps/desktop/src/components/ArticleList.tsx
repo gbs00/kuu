@@ -1,3 +1,4 @@
+import { articleDates, publicSource } from "../lib/articleDisplay";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Highlighter, Search, Star, X } from "lucide-react";
 import { useEffect, useRef } from "react";
@@ -11,17 +12,20 @@ interface ArticleListProps {
   loading: boolean;
   hasMore: boolean;
   embedded?: boolean;
+  section?: string;
+  rssOnly?: boolean;
   onSearchChange: (val: string) => void;
   onSelect: (id: string) => void;
   onLoadMore: () => void;
 }
 
-function formatDateShort(ts: number): string {
-  const d = new Date(ts);
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${m}-${day}`;
-}
+const emptyText: Record<string, string> = {
+  inbox: "暂存箱里还没有文章，可以用浏览器扩展或手动剪存。",
+  library: "还没有移入文库的文章。",
+  archive: "归档的文章会保存在这里。",
+  starred: "给文章加星，方便下次找到它。",
+  feeds: "这里还没有订阅文章，试试刷新订阅。",
+};
 
 export function ArticleList({
   items,
@@ -31,6 +35,8 @@ export function ArticleList({
   loading,
   hasMore,
   embedded = false,
+  section = "inbox",
+  rssOnly = false,
   onSearchChange,
   onSelect,
   onLoadMore,
@@ -61,7 +67,7 @@ export function ArticleList({
           <input
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="检索标题、正文（支持中文分词）..."
+            placeholder="搜索标题或正文"
           />
           {search && (
             <button
@@ -82,8 +88,7 @@ export function ArticleList({
       <div className="list-scroll" ref={scrollRef}>
         {items.length === 0 && !loading ? (
           <div className="empty-state" style={{ padding: 24 }}>
-            <div style={{ fontSize: 13 }}>当前视图为空</div>
-            <div style={{ fontSize: 12 }}>使用 Edge 剪存插件或点击左下角「手动剪存」添加文章</div>
+            {search.trim() ? "没有找到匹配的文章，换个关键词试试。" : emptyText[section]}
           </div>
         ) : (
           <div
@@ -96,6 +101,8 @@ export function ArticleList({
             {virtualItems.map((vRow) => {
               const item = items[vRow.index];
               if (!item) return null;
+              const dates = articleDates(item);
+              const site = publicSource(item.originalUrl) ? item.siteName || new URL(item.originalUrl).hostname : "本地";
               return (
                 <div
                   key={item.id}
@@ -114,24 +121,20 @@ export function ArticleList({
                     className={`article-row ${selectedId === item.id ? "selected" : ""}`}
                     onClick={() => onSelect(item.id)}
                   >
-                    <div className="article-row-title">{item.title}</div>
-                    <div className="article-row-excerpt">{item.excerpt}</div>
+                    <div className="article-row-title">{item.displayTitle}</div>
+                    <div className="article-row-excerpt">{item.displayExcerpt}</div>
                     <div className="article-row-meta">
-                      {item.sourceType === "rss" && (
-                        <span className="source-badge-rss" title="RSS 订阅文章">
-                          RSS
-                        </span>
+                      {!rssOnly && (embedded ? item.sourceType !== "rss" : item.sourceType === "rss") && (
+                        <span className="source-badge-rss">{embedded ? "剪存" : "RSS"}</span>
                       )}
-                      <span>{item.siteName || "本地"}</span>
-                      <span>·</span>
-                      <span>{item.readingTimeMin} 分钟</span>
-                      <span>·</span>
-                      <span>{formatDateShort(item.clippedAt)}</span>
+                      <span className="article-source" title={site}>{site}</span>
+                      <span title={item.readingTimeMin + " 分钟"}>{item.readingTimeMin > 999 ? "999+" : item.readingTimeMin} 分钟</span>
+                      <span title={dates.title}>{embedded && dates.published || dates.clipped}</span>
                       {item.isStarred && <Star size={11} fill="currentColor" />}
                       {item.highlightCount > 0 && (
                         <span style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
                           <Highlighter size={11} />
-                          {item.highlightCount}
+                          {item.highlightCount > 999 ? "999+" : item.highlightCount}
                         </span>
                       )}
                     </div>

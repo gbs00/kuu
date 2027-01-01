@@ -13,6 +13,7 @@ pub struct ClipImageCandidate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipPayload {
+    #[serde(default)]
     pub url: String,
     pub title: String,
     pub author: Option<String>,
@@ -75,6 +76,11 @@ pub struct MediaAssetRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArticleSummary {
+    pub display_title: String,
+    pub display_excerpt: String,
+    pub content_revision: i64,
+    #[serde(skip)]
+    pub(crate) rowid: i64,
     pub id: String,
     pub canonical_url: String,
     pub original_url: String,
@@ -101,7 +107,6 @@ pub struct ArticleSummary {
 pub struct ArticleDetail {
     #[serde(flatten)]
     pub summary: ArticleSummary,
-    pub content_revision: i64,
     pub content_markdown: String,
     pub content_html: String,
     pub media_map: HashMap<String, MediaAssetRef>,
@@ -125,6 +130,8 @@ pub struct ClipResponse {
     pub article: ArticleDetail,
     pub deduplicated: bool,
     pub preserved_user_edits: bool,
+    #[serde(skip)]
+    pub queue_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +183,9 @@ pub struct UpdateArticlePatch {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HighlightItem {
+    pub article_display_title: String,
+    #[serde(skip)]
+    pub(crate) article_rowid: i64,
     pub id: String,
     pub article_id: String,
     pub article_title: Option<String>,
@@ -241,7 +251,7 @@ pub struct HighlightListPage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct ReaderSettings {
     pub theme: String,
     pub paper_grain: bool,
@@ -297,6 +307,7 @@ pub struct PicGoHealthStatus {
     pub detail: String,
 }
 
+#[cfg(any(test, debug_assertions))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StressSeedResult {
@@ -307,6 +318,7 @@ pub struct StressSeedResult {
     pub elapsed_ms: f64,
 }
 
+#[cfg(any(test, debug_assertions))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FtsBenchResult {
@@ -317,6 +329,7 @@ pub struct FtsBenchResult {
     pub total_hits: i64,
 }
 
+#[cfg(any(test, debug_assertions))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteBurstResult {

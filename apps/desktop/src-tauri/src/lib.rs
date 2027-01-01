@@ -21,6 +21,9 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WindowEvent};
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_TRAY_PNG: &[u8] = include_bytes!("../icons/tray-macos.png");
+
 fn resolve_data_dir(app: &tauri::App) -> Result<PathBuf, String> {
     if let Ok(custom) = std::env::var("KUU_DATA_DIR") {
         let trimmed = custom.trim();
@@ -69,68 +72,55 @@ pub(crate) fn parse_kuu_media_uri(uri: &tauri::http::Uri) -> Option<(String, Str
     Some((variant.to_string(), sha256.to_string()))
 }
 
+async fn media_response(
+    db: Option<Database>,
+    uri: &tauri::http::Uri,
+) -> tauri::http::Response<Vec<u8>> {
+    let response = tauri::http::Response::builder().header("Cache-Control", "no-store");
+    let Some((variant, sha)) = parse_kuu_media_uri(uri) else {
+        return response.status(400).body(Vec::new()).unwrap();
+    };
+    let Some(db) = db else {
+        return response.status(503).body(Vec::new()).unwrap();
+    };
+    match db.can_read_media(sha.clone()).await {
+        Ok(true) => {}
+        Ok(false) => return response.status(404).body(Vec::new()).unwrap(),
+        Err(_) => return response.status(503).body(Vec::new()).unwrap(),
+    }
+    // Release the pooled reader before disk I/O.
+    match tokio::task::spawn_blocking(move || {
+        read_cached_media_bytes(db.media_root(), &variant, &sha)
+    })
+    .await
+    {
+        Ok(Ok((bytes, mime))) => response.header("Content-Type", mime).body(bytes).unwrap(),
+        _ => response.status(404).body(Vec::new()).unwrap(),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let media_root_slot: Arc<std::sync::RwLock<Option<PathBuf>>> =
-        Arc::new(std::sync::RwLock::new(None));
-    let media_root_for_proto = media_root_slot.clone();
+    let media_db_slot: Arc<std::sync::OnceLock<Database>> = Arc::new(std::sync::OnceLock::new());
+    let media_db_for_proto = media_db_slot.clone();
 
-    let app = tauri::Builder::default()
+    // Keep Tauri's complete macOS menu and AppKit responder chain (including
+    // Edit selectors and performClose:). The tray has its own independent menu.
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.enable_macos_default_menu(true);
+    let app = builder
         .register_asynchronous_uri_scheme_protocol("kuu-media", move |_ctx, request, responder| {
-            let parsed_uri = parse_kuu_media_uri(request.uri());
-            let root_opt = media_root_for_proto.read().ok().and_then(|g| g.clone());
-
+            let db = media_db_for_proto.get().cloned();
             tauri::async_runtime::spawn(async move {
-                let Some((variant, sha256)) = parsed_uri else {
-                    responder.respond(
-                        tauri::http::Response::builder()
-                            .status(400)
-                            .body(b"Invalid media URI".to_vec())
-                            .unwrap(),
-                    );
-                    return;
-                };
-
-                let Some(root) = root_opt else {
-                    responder.respond(
-                        tauri::http::Response::builder()
-                            .status(503)
-                            .body(b"Media store initializing".to_vec())
-                            .unwrap(),
-                    );
-                    return;
-                };
-
-                let result = tokio::task::spawn_blocking(move || {
-                    read_cached_media_bytes(&root, &variant, &sha256)
-                })
-                .await;
-
-                match result {
-                    Ok(Ok((bytes, mime))) => responder.respond(
-                        tauri::http::Response::builder()
-                            .status(200)
-                            .header("Content-Type", mime)
-                            .header("Cache-Control", "public, max-age=31536000, immutable")
-                            .body(bytes)
-                            .unwrap(),
-                    ),
-                    _ => responder.respond(
-                        tauri::http::Response::builder()
-                            .status(404)
-                            .body(b"Not found".to_vec())
-                            .unwrap(),
-                    ),
-                }
+                responder.respond(media_response(db, request.uri()).await);
             });
         })
         .setup(move |app| {
             let data_dir = resolve_data_dir(app)?;
             let db = Database::open(&data_dir)?;
 
-            if let Ok(mut guard) = media_root_slot.write() {
-                *guard = Some(db.media_root().to_path_buf());
-            }
+            media_db_slot.set(db.clone()).map_err(|_| "Media store already initialized")?;
 
             let port = std::env::var("KUU_INGEST_PORT")
                 .ok()
@@ -216,10 +206,14 @@ pub fn run() {
                     }
                 });
 
-            if let Ok(tray_icon) =
-                tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))
-            {
-                tray_builder = tray_builder.icon(tray_icon);
+            #[cfg(target_os = "macos")]
+            let tray_png = MACOS_TRAY_PNG;
+            #[cfg(not(target_os = "macos"))]
+            let tray_png = include_bytes!("../icons/tray.png");
+
+            if let Ok(tray_icon) = tauri::image::Image::from_bytes(tray_png) {
+                // Tauri uses the alpha mask on macOS and the original colors elsewhere.
+                tray_builder = tray_builder.icon_templated(tray_icon);
             } else if let Some(icon) = app.default_window_icon().cloned() {
                 tray_builder = tray_builder.icon(icon);
             }
@@ -252,9 +246,13 @@ pub fn run() {
             commands::clear_clipboard,
             commands::open_external_url,
             commands::check_picgo,
+            #[cfg(debug_assertions)]
             commands::seed_stress_dataset,
+            #[cfg(debug_assertions)]
             commands::clear_stress_dataset,
+            #[cfg(debug_assertions)]
             commands::run_fts_benchmark,
+            #[cfg(debug_assertions)]
             commands::run_write_burst_benchmark,
             commands::list_feeds,
             commands::get_rss_stats,
@@ -292,6 +290,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::parse_kuu_media_uri;
+
+    #[test]
+    fn macos_tray_template_is_44px_black_with_transparency() {
+        let icon = tauri::image::Image::from_bytes(super::MACOS_TRAY_PNG).unwrap();
+        assert_eq!((icon.width(), icon.height()), (44, 44));
+        assert_eq!(icon.rgba().len(), 44 * 44 * 4);
+        let pixels = icon.rgba().chunks_exact(4);
+        assert!(pixels.clone().any(|p| p[3] == 0));
+        assert!(pixels.clone().any(|p| p[3] > 0));
+        for pixel in pixels.filter(|p| p[3] > 0) {
+            assert_eq!(&pixel[..3], &[0, 0, 0]);
+        }
+    }
 
     #[test]
     fn validates_kuu_media_uri_strictly() {

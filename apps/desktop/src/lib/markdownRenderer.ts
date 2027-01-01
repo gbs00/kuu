@@ -1,3 +1,4 @@
+import { isInternalSource } from "./articleDisplay";
 import DOMPurify from "dompurify";
 import hljs from "highlight.js/lib/core";
 import bash from "highlight.js/lib/languages/bash";
@@ -418,6 +419,17 @@ export function renderArticleMarkdown(
 
   root.querySelectorAll("a[href]").forEach((a) => {
     const href = a.getAttribute("href") || "";
+    // Drop internal destinations before WKWebView can offer context-menu
+    // navigation or open them via a modified click. Keep the visible label.
+    try {
+      if (isInternalSource(new URL(href, "https://reader.invalid/"))) {
+        a.removeAttribute("href");
+        return;
+      }
+    } catch {
+      a.removeAttribute("href");
+      return;
+    }
     if (href.startsWith("http://") || href.startsWith("https://")) {
       a.setAttribute("target", "_blank");
       a.setAttribute("rel", "noopener noreferrer");

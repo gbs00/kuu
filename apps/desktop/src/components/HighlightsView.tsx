@@ -538,7 +538,7 @@ export function HighlightsView({
       <header className="highlights-header" data-tauri-drag-region>
         <div data-tauri-drag-region>
           <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, pointerEvents: "none" }}>
-            高亮与笔记
+            高亮与批注
           </h2>
           <div
             style={{
@@ -548,7 +548,7 @@ export function HighlightsView({
               pointerEvents: "none",
             }}
           >
-            共 {totalCount.toLocaleString()} 条独立标注（已加载 {items.length.toLocaleString()} 条）
+            共 {totalCount.toLocaleString()} 条高亮
           </div>
         </div>
 
@@ -559,7 +559,7 @@ export function HighlightsView({
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="全文检索高亮与批注..."
+            placeholder="搜索高亮或批注"
           />
           {search && (
             <button
@@ -652,7 +652,7 @@ export function HighlightsView({
                     }
                     title="跳转查看原文（当前未保存草稿将自动暂存）"
                   >
-                    <span>{editingHighlight.articleTitle || "查看原文"}</span>
+                    <span>{editingHighlight.articleDisplayTitle || "查看原文"}</span>
                     <ArrowUpRight size={13} />
                   </button>
                 </div>
@@ -811,8 +811,8 @@ export function HighlightsView({
       <div ref={scrollRef} style={{ flex: 1, overflowY: "auto", padding: "18px 28px 60px" }}>
         {items.length === 0 && !loading ? (
           <div className="empty-state">
-            <div>还没有符合条件的高亮记录</div>
-            <div style={{ fontSize: 12 }}>在阅读器中划词选择任意句子即可生成高亮与批注</div>
+            <div>{search.trim() || color !== "all" ? "没有找到匹配的高亮" : "还没有高亮"}</div>
+            <div style={{ fontSize: 12 }}>{search.trim() || color !== "all" ? "试试其他关键词或颜色。" : "在正文里选中文字，就能高亮或写批注。"}</div>
           </div>
         ) : (
           <div
@@ -888,7 +888,7 @@ export function HighlightsView({
                         style={{ padding: "0 6px", fontSize: 12 }}
                         onClick={() => onJumpToArticle(h.articleId, h.paragraphIndex)}
                       >
-                        <span>{h.articleTitle || "查看原文"}</span>
+                        <span>{h.articleDisplayTitle || "查看原文"}</span>
                         <ArrowUpRight size={13} />
                       </button>
 

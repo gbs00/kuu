@@ -40,7 +40,7 @@ export function Sidebar({
           className={`status-dot ${ingestStatus?.running ? "online" : ""}`}
           title={
             ingestStatus?.running
-              ? `本地剪存服务运行中 (${ingestStatus.bindAddr})`
+              ? `本地剪存服务运行中`
               : "剪存服务未运行"
           }
         />
@@ -90,7 +90,7 @@ export function Sidebar({
           onClick={() => onSelect("highlights")}
         >
           <Highlighter size={15} />
-          <span>高亮与笔记</span>
+          <span>高亮与批注</span>
         </button>
       </nav>
 

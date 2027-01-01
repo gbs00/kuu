@@ -794,7 +794,7 @@ export function FeedsPane({
                           />
                         </label>
                         <label className="field-group" style={{ marginBottom: 8 }}>
-                          <span className="field-label">轮询间隔（5–1440 分钟）</span>
+                          <span className="field-label">更新频率（5–1440 分钟）</span>
                           <input
                             type="number"
                             className="text-input"
@@ -836,7 +836,7 @@ export function FeedsPane({
                         {confirmDeleteId === feed.id ? (
                           <div className="feed-unsubscribe-confirm">
                             <div className="feed-unsubscribe-note">
-                              退订「{feed.title}」？退订后将保留已保存的文章与高亮笔记，仅停止后续抓取。
+                              退订「{feed.title}」？退订后将保留已保存的文章、高亮和批注，仅停止后续抓取。
                             </div>
                             <div className="feed-form-actions">
                               <button

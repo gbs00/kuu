@@ -1,3 +1,4 @@
+import { articleDates, publicSource, markdownQuote } from "../lib/articleDisplay";
 import {
   Archive,
   BookOpen,
@@ -186,7 +187,7 @@ const COLORS: HighlightColor[] = ["amber", "sage", "sky", "rose", "lavender"];
 
 function isSafeHttpExternalUrl(raw: string): boolean {
   const trimmed = raw.trim();
-  return /^https?:\/\//i.test(trimmed);
+  return /^https?:\/\//i.test(trimmed) && publicSource(trimmed) !== null;
 }
 
 /**
@@ -217,6 +218,39 @@ function isContentRevisionConflictError(msg: string): boolean {
     lower.includes("content_revision") ||
     lower.includes("contentrevision")
   );
+}
+
+// Copying a private note requires exact DOM boundaries. Do not reuse the
+// selection toolbar's anchor recovery, which can substitute or clamp an end.
+function quoteBounds(prose: Element, range: Range) {
+  function endpoint(container: Node, offset: number, side: "start" | "end") {
+    // An element offset lies between children. Inspect the child on the
+    // selected side of the boundary, never the adjacent unselected block.
+    const node = container instanceof Text
+      ? container
+      : container.childNodes[side === "start" ? offset : offset - 1];
+    if (!(node instanceof Text || node instanceof Element)) return;
+    const element = node instanceof Text ? node.parentElement : node;
+    const block = element?.closest("[data-p-idx]");
+    if (!block || !prose.contains(block)) return;
+    const index = block.getAttribute("data-p-idx");
+    if (!index || !/^\d+$/.test(index)) return;
+
+    const prefix = prose.ownerDocument.createRange();
+    prefix.selectNodeContents(block);
+    if (node === container) prefix.setEnd(node, offset);
+    else if (side === "start") prefix.setEnd(node, 0);
+    else prefix.setEnd(node, node instanceof Text ? node.length : node.childNodes.length);
+    return { index: Number(index), offset: prefix.toString().length };
+  }
+
+  const start = endpoint(range.startContainer, range.startOffset, "start");
+  const end = endpoint(range.endContainer, range.endOffset, "end");
+  if (!start || !end) return;
+  return {
+    paragraphIndex: start.index, startOffset: start.offset,
+    endParagraphIndex: end.index, endOffset: end.offset,
+  };
 }
 
 export function ReaderView({
@@ -259,7 +293,16 @@ export function ReaderView({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const proseRef = useRef<HTMLDivElement | null>(null);
   const marginRailRef = useRef<HTMLElement | null>(null);
-  const topbarRef = useRef<HTMLElement | null>(null);
+  const [dimmed, setDimmed] = useState(false);
+  const [narrow, setNarrow] = useState(() => window.matchMedia?.("(max-width: 1180px)").matches ?? false);
+  useEffect(() => {
+    const media = window.matchMedia?.("(max-width: 1180px)");
+    if (!media) return;
+    const update = () => setNarrow(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
   const resolvedRef = useRef<ResolvedHighlight[]>([]);
   const indexRef = useRef<ParagraphHighlightIndex>(new Map());
   const cardHeightMapRef = useRef<Map<string, number>>(new Map());
@@ -324,15 +367,33 @@ export function ReaderView({
     [ownHighlights]
   );
 
+  // Keep the committed HTML while a native selection touches the prose. A
+  // newer media map replaces the pending one, never the selected text nodes.
+  const media = useMemo(() => ({
+    id: article?.id, revision: article?.contentRevision, map: article?.mediaMap,
+  }), [article?.id, article?.contentRevision, article?.mediaMap]);
+  const [shownMedia, setShownMedia] = useState(media);
+  const sameBody = media.id === shownMedia.id && media.revision === shownMedia.revision;
+  const mediaMap = sameBody ? shownMedia.map : media.map;
+  useLayoutEffect(() => {
+    if (shownMedia === media) return;
+    const flush = () => {
+      const prose = proseRef.current;
+      const selection = window.getSelection();
+      if (sameBody && prose && selection && !selection.isCollapsed &&
+          (prose.contains(selection.anchorNode) || prose.contains(selection.focusNode))) return;
+      setShownMedia(media);
+    };
+    document.addEventListener("selectionchange", flush);
+    flush();
+    return () => document.removeEventListener("selectionchange", flush);
+  }, [media, shownMedia, sameBody]);
+
   const rendered = useMemo(() => {
-    if (!article) return null;
-    return renderArticleMarkdown(
-      article.contentMarkdown,
-      article.mediaMap,
-      article.title,
-      hasTitleHighlight
-    );
-  }, [article?.id, article?.title, article?.contentMarkdown, article?.mediaMap, hasTitleHighlight]);
+    if (!article || !mediaMap) return null;
+    return renderArticleMarkdown(article.contentMarkdown, mediaMap, article.title, hasTitleHighlight);
+  }, [article?.id, article?.title, article?.contentMarkdown, mediaMap, hasTitleHighlight]);
+  const proseHtml = useMemo(() => ({ __html: rendered?.html ?? "" }), [rendered]);
 
   // Close TOC popover when switching articles or when current article has no headings
   useEffect(() => {
@@ -613,7 +674,10 @@ export function ReaderView({
 
     const ro = new ResizeObserver(() => scheduleMarginLayout());
     ro.observe(prose);
-    if (marginRailRef.current) ro.observe(marginRailRef.current);
+    if (marginRailRef.current) {
+      ro.observe(marginRailRef.current);
+      scheduleMarginLayout();
+    }
 
     const onImageLoad = () => scheduleMarginLayout();
     const imgs = Array.from(prose.querySelectorAll("img"));
@@ -636,6 +700,7 @@ export function ReaderView({
     settings.contentWidth,
     settings.fontFamily,
     settings.showMarginNotes,
+    narrow,
     scheduleMarginLayout,
   ]);
 
@@ -711,7 +776,8 @@ export function ReaderView({
   useEffect(() => {
     const scroller = scrollContainerRef.current;
     if (!scroller) return;
-    let isDimmed = false;
+    let isDimmed = scroller.scrollTop > 192;
+    setDimmed(isDimmed);
     const onScroll = () => {
       const top = scroller.scrollTop;
       onScrollTopChange?.(top);
@@ -720,15 +786,15 @@ export function ReaderView({
         setClickedToolbar(null);
         clearProseSelection();
       }
-      const shouldDim = top > 48;
+      const shouldDim = top > 192;
       if (shouldDim !== isDimmed) {
         isDimmed = shouldDim;
-        topbarRef.current?.classList.toggle("dimmed", shouldDim);
+        setDimmed(shouldDim);
       }
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });
     return () => scroller.removeEventListener("scroll", onScroll);
-  }, [article?.id, onScrollTopChange, clearProseSelection]);
+  }, [article?.id, article?.contentRevision, restoreScrollTop, onScrollTopChange, clearProseSelection]);
 
   const openHighlightToolbar = useCallback((hit: HighlightItem, clientX: number, clientY: number) => {
     if (editingNoteIdRef.current !== null) return;
@@ -828,8 +894,9 @@ export function ReaderView({
           return;
         }
         const href = linkEl.getAttribute("href") || "";
-        if (isSafeHttpExternalUrl(href)) {
+        if (/^(?:https?:|kuu-local:)/i.test(href.trim())) {
           e.preventDefault();
+          if (!isSafeHttpExternalUrl(href)) return;
           void handleOpenExternalUrl(href);
           return;
         }
@@ -1068,7 +1135,7 @@ export function ReaderView({
       return;
     }
     if (ownHighlights.length > 0) {
-      setFullTextNotice("当前文章已有高亮，为保护锚点位置已锁定原文");
+      setFullTextNotice("已有高亮，已保留原文");
       return;
     }
     const capturedArticleId = article.id;
@@ -1081,8 +1148,8 @@ export function ReaderView({
       const result = await onFetchFullText(capturedArticleId, capturedRevision);
       if (currentArticleIdRef.current !== capturedArticleId) return;
       if (result.upgraded) {
-        clearProseSelection();
-        setClickedToolbar(null);
+        // The update event may have deferred this revision. Only the body
+        // change effect can dismiss the selection and its toolbar.
         setFullTextNotice("已抓取完整正文");
       } else if (result.reason) {
         setFullTextNotice(result.reason);
@@ -1100,12 +1167,60 @@ export function ReaderView({
   };
 
   const copyQuoteText = useCallback(
-    (quote: string) => {
-      if (!article) return;
-      const mdQuote = `> ${quote}\n>\n> — [${article.title}](${article.originalUrl})`;
-      navigator.clipboard?.writeText(mdQuote);
-      clearProseSelection();
-      setClickedToolbar(null);
+    async (clicked?: HighlightItem) => {
+      const prose = proseRef.current;
+      if (!article || !prose) return;
+      const seq = selectionSeqRef.current;
+      const version = contentVersionRef.current;
+      const edit = editSessionSeqRef.current;
+      const selection = window.getSelection();
+      const count = selection?.rangeCount ?? 0;
+      // A Range is live. Snapshot endpoints by value before the asynchronous write.
+      const endpoints = count === 1 ? selection!.getRangeAt(0) : null;
+      const { startContainer, startOffset, endContainer, endOffset } = endpoints ?? {};
+      // Re-read the actual selection. Keyboard changes do not fire mouseup.
+      const resolved = resolvedRef.current;
+      let target: ReturnType<typeof quoteBounds>;
+      let quote: string;
+      if (clicked) {
+        quote = clicked.quote;
+        target = resolved.find((hit) => hit.highlight.id === clicked.id);
+      } else {
+        if (!endpoints || endpoints.collapsed || !prose.contains(endpoints.commonAncestorContainer)) {
+          setActionError("选区已变化，请重新选择要复制的文字。");
+          return;
+        }
+        quote = selection!.toString();
+        if (!quote.trim()) return;
+        if (quote === quote.trim()) target = quoteBounds(prose, endpoints);
+      }
+      const matches = target ? resolved.filter((hit) =>
+        hit.paragraphIndex === target.paragraphIndex &&
+        hit.endParagraphIndex === target.endParagraphIndex &&
+        hit.startOffset === target.startOffset && hit.endOffset === target.endOffset
+      ) : [];
+      const unique = matches.length === 1 ? matches[0] : undefined;
+      const note = unique && (clicked || endpoints?.toString() === unique.range.toString())
+        ? unique.highlight.note
+        : undefined;
+      const current = () => seq === selectionSeqRef.current && version === contentVersionRef.current &&
+        edit === editSessionSeqRef.current && currentArticleIdRef.current === article.id;
+      try {
+        await navigator.clipboard.writeText(markdownQuote(quote, article, note));
+        if (!current()) return;
+        const live = window.getSelection();
+        if ((live?.rangeCount ?? 0) !== count || count > 1) return;
+        if (count === 1) {
+          const range = live!.getRangeAt(0);
+          if (range.startContainer !== startContainer || range.startOffset !== startOffset ||
+              range.endContainer !== endContainer || range.endOffset !== endOffset) return;
+        }
+        setActionError(null);
+        clearProseSelection();
+        setClickedToolbar(null);
+      } catch {
+        if (current()) setActionError("复制失败，请允许访问剪贴板后重试。");
+      }
     },
     [article, clearProseSelection]
   );
@@ -1250,11 +1365,11 @@ export function ReaderView({
 
   const notedHighlights = ownHighlights.filter((h) => h.note.trim().length > 0);
 
+  const dates = articleDates(article);
   return (
     <main className="reader-shell">
       <header
-        className={`reader-topbar ${focusMode ? "focus-mode" : ""}`}
-        ref={topbarRef}
+        className={`reader-topbar ${dimmed ? "dimmed" : ""} ${focusMode ? "focus-mode" : ""}`}
         data-tauri-drag-region
       >
         <div className="toolbar-group">
@@ -1288,7 +1403,7 @@ export function ReaderView({
               onClick={handleFetchFullText}
               title={
                 ownHighlights.length > 0
-                  ? "当前文章已有高亮，为保护锚点位置已锁定原文"
+                  ? "已有高亮，已保留原文"
                   : fetchingFullText
                     ? "正在抓取原文全文..."
                     : "尝试从原文网页抓取完整正文"
@@ -1310,7 +1425,7 @@ export function ReaderView({
             <Star size={14} fill={article.isStarred ? "currentColor" : "none"} />
           </button>
           <button
-            className="icon-btn"
+            className={article.status === "library" ? "icon-btn active" : "icon-btn"}
             onClick={() =>
               onUpdateArticle({
                 status: article.status === "library" ? "inbox" : "library",
@@ -1319,16 +1434,16 @@ export function ReaderView({
             title={article.status === "library" ? "移回暂存箱" : "移入文库"}
           >
             <BookOpen size={14} />
-            <span>{article.status === "library" ? "已在文库" : "入文库"}</span>
+            <span>{article.status === "library" ? "移回暂存箱" : "入文库"}</span>
           </button>
           <button
-            className="icon-btn"
+            className={article.status === "archive" ? "icon-btn active" : "icon-btn"}
             onClick={() =>
               onUpdateArticle({
                 status: article.status === "archive" ? "inbox" : "archive",
               })
             }
-            title="归档"
+            title={article.status === "archive" ? "移回暂存箱" : "归档"}
           >
             <Archive size={14} />
           </button>
@@ -1607,9 +1722,9 @@ export function ReaderView({
             <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 6 }}>
               {(
                 [
-                  ["serif", "书宋 / Serif"],
-                  ["kai", "霞鹜文楷"],
-                  ["sans", "苹方黑体"],
+                  ["serif", "宋体"],
+                  ["kai", "楷体（若已安装）"],
+                  ["sans", "黑体"],
                   ["mono-editorial", "等宽文档"],
                 ] as [ReaderFontFamily, string][]
               ).map(([key, label]) => (
@@ -1617,6 +1732,7 @@ export function ReaderView({
                   key={key}
                   className={`btn ${settings.fontFamily === key ? "primary" : ""}`}
                   style={{ padding: "5px 6px", fontSize: 11.5 }}
+                  title={key === "kai" ? "优先使用已安装的霞鹜文楷，否则使用系统楷体或衬线字体" : undefined}
                   onClick={() => onUpdateSettings({ fontFamily: key })}
                 >
                   {label}
@@ -1672,10 +1788,11 @@ export function ReaderView({
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
             <input
               type="checkbox"
-              checked={settings.showMarginNotes}
+              disabled={narrow}
+              checked={!narrow && settings.showMarginNotes}
               onChange={(e) => onUpdateSettings({ showMarginNotes: e.target.checked })}
             />
-            <span>右侧留白批注（宽屏）</span>
+            <span>{narrow ? "加宽窗口后可开启右侧批注" : "右侧留白批注"}</span>
           </label>
         </div>
       )}
@@ -1693,13 +1810,14 @@ export function ReaderView({
         >
           <article className="reader-prose-column">
             <header className="article-header">
-              <h1 className="article-title">{article.title}</h1>
+              <h1 className="article-title">{article.displayTitle}</h1>
               <div className="article-byline">
                 {article.author && <span>{article.author}</span>}
-                {article.siteName && <span>{article.siteName}</span>}
+                {publicSource(article.originalUrl) && article.siteName && <span>{article.siteName}</span>}
+                <span title={dates.title}>{dates.published ? "发布于 " + dates.published : "剪存于 " + dates.clipped}</span>
                 <span>{article.wordCount.toLocaleString()} 字</span>
                 <span>约 {article.readingTimeMin} 分钟</span>
-                {isSafeHttpExternalUrl(article.originalUrl) && (
+                {publicSource(article.originalUrl) && isSafeHttpExternalUrl(article.originalUrl) && (
                   <a
                     href={article.originalUrl}
                     target="_blank"
@@ -1724,11 +1842,11 @@ export function ReaderView({
               onMouseUp={handleProseMouseUp}
               onClick={handleProseClick}
               onContextMenu={handleProseContextMenu}
-              dangerouslySetInnerHTML={{ __html: rendered.html }}
+              dangerouslySetInnerHTML={proseHtml}
             />
           </article>
 
-          {settings.showMarginNotes && notedHighlights.length > 0 && (
+          {!narrow && settings.showMarginNotes && notedHighlights.length > 0 && (
             <aside className="margin-rail" ref={marginRailRef} aria-label="批注">
               {notedHighlights.map((h) => {
                 const top = positionLookup.get(h.id);
@@ -1828,7 +1946,7 @@ export function ReaderView({
             <button
               className="icon-btn"
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => copyQuoteText(selectionAnchor.quote)}
+              onClick={() => void copyQuoteText()}
               title="复制 Markdown 引用"
             >
               <Copy size={13} />
@@ -1933,7 +2051,7 @@ export function ReaderView({
           <button
             className="icon-btn"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => copyQuoteText(toolbarHighlight.quote)}
+            onClick={() => void copyQuoteText(toolbarHighlight)}
             title="复制 Markdown 引用"
           >
             <Copy size={13} />

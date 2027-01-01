@@ -1,3 +1,4 @@
+import { publicSource } from "../lib/articleDisplay";
 import { X } from "lucide-react";
 import { useState } from "react";
 import type { ArticleDetail } from "@kuu/shared";
@@ -9,7 +10,7 @@ interface QuickClipModalProps {
 }
 
 export function QuickClipModal({ onClipped, onClose }: QuickClipModalProps) {
-  const [url, setUrl] = useState("https://notes.kuu.local/" + Date.now());
+  const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
   const [tags, setTags] = useState("");
   const [markdown, setMarkdown] = useState("");
@@ -21,6 +22,10 @@ export function QuickClipModal({ onClipped, onClose }: QuickClipModalProps) {
     setError("");
     if (!title.trim() || !markdown.trim()) {
       setError("请填写标题和正文 Markdown。");
+      return;
+    }
+    if (url.trim() && (!/^https?:\/\//i.test(url.trim()) || !publicSource(url.trim()))) {
+      setError("请填写有效的 HTTP 或 HTTPS 网址，或留空。");
       return;
     }
     setSaving(true);
@@ -36,6 +41,10 @@ export function QuickClipModal({ onClipped, onClose }: QuickClipModalProps) {
         status: "inbox",
         sourceType: "manual",
       });
+      if (res.deduplicated) {
+        setError("该网址已保存且已保留原文，若需另存可清空来源网址后重新保存。");
+        return;
+      }
       onClipped(res.article);
       onClose();
     } catch (err) {
@@ -57,7 +66,7 @@ export function QuickClipModal({ onClipped, onClose }: QuickClipModalProps) {
 
         <form onSubmit={handleSubmit}>
           <div className="field-group">
-            <label className="field-label">来源 URL（用于规范化去重）</label>
+            <label className="field-label">来源网址（选填）</label>
             <input className="text-input" value={url} onChange={(e) => setUrl(e.target.value)} />
           </div>
           <div className="field-group">

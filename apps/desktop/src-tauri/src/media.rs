@@ -108,6 +108,7 @@ pub struct EnqueueOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaJobKind {
     Manual,
+    ManualRetry,
     ManualFeed { feed_id: String },
     AutoRss { feed_id: Option<String> },
 }
@@ -146,6 +147,7 @@ pub(crate) fn is_remote_image_candidate(raw: &str) -> bool {
         return false;
     };
     matches!(parsed.scheme(), "http" | "https")
+        && !crate::url_norm::is_internal_source(&parsed)
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed.host_str().is_some_and(|host| {
@@ -336,7 +338,7 @@ impl MediaCacheQueue {
                 };
             };
             for url in job.urls {
-                if !seen_in_call.insert(url.clone()) {
+                if !is_remote_image_candidate(&url) || !seen_in_call.insert(url.clone()) {
                     continue;
                 }
                 let key = (
@@ -557,7 +559,7 @@ async fn process_image_job(
         .await;
         let (error, permanent) = match download_res {
             Ok(cached) => match db
-                .attach_media_to_article(article_id.clone(), expected_rev, cached)
+                .attach_downloaded_media(article_id.clone(), expected_rev, cached, kind.clone())
                 .await
             {
                 Ok(true) => {
@@ -565,7 +567,12 @@ async fn process_image_job(
                     internal_job.guard.release_url(&url);
                     continue;
                 }
-                Ok(false) => break,
+                Ok(false) => {
+                    // A different instance won this URL, or the revision changed.
+                    // The next preflight aborts stale jobs before any further GET.
+                    internal_job.guard.release_url(&url);
+                    continue;
+                }
                 Err(e) => (e, false),
             },
             Err(e) => {
@@ -686,6 +693,9 @@ pub fn validate_public_http_url(raw_url: &str) -> Result<Url, String> {
     }
 
     let mut parsed = Url::parse(trimmed).map_err(|e| format!("Invalid URL: {e}"))?;
+    if crate::url_norm::is_internal_source(&parsed) {
+        return Err("Blocked internal clip source".into());
+    }
     match parsed.scheme() {
         "http" | "https" => {}
         scheme => return Err(format!("Disallowed URL scheme: {scheme}")),
@@ -1842,6 +1852,7 @@ pub async fn download_and_cache_image(
     download_and_cache_image_inner(media_root, image_url, false).await
 }
 
+#[cfg(any(test, debug_assertions))]
 pub fn generate_synthetic_stress_image(media_root: &Path, idx: usize) -> Result<CachedMedia, String> {
     let width: u32 = 1200;
     let height: u32 = 640;
@@ -1888,6 +1899,53 @@ pub fn generate_synthetic_stress_image(media_root: &Path, idx: usize) -> Result<
     sanitize_and_store_image(media_root, &raw.into_inner(), &synthetic_url)
 }
 
+#[cfg(target_os = "macos")]
+fn open_cached_file(root: &Path, dir: &str, name: &str) -> std::io::Result<fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Pin the media root, then open one component at a time. O_NONBLOCK
+    // also avoids blocking on an unexpected FIFO before the handle check.
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let child = |parent: &fs::File, part: &str, flags| {
+        let part = CString::new(part)?;
+        // SAFETY: parent and the NUL-terminated single component outlive openat.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                part.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | flags,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: openat returned a fresh descriptor. Transfer ownership once.
+        Ok(unsafe { fs::File::from_raw_fd(fd) })
+    };
+    let directory = child(&root, dir, libc::O_DIRECTORY)?;
+    child(&directory, name, libc::O_NONBLOCK)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_cached_file(root: &Path, dir: &str, name: &str) -> std::io::Result<fs::File> {
+    // Portable fallback checks static links. Metadata and bytes below always
+    // come from the same handle, but only Darwin pins directory components.
+    let directory = root.join(dir);
+    let path = directory.join(name);
+    if !root.symlink_metadata()?.is_dir()
+        || !directory.symlink_metadata()?.is_dir()
+        || !path.symlink_metadata()?.is_file()
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    fs::File::open(path)
+}
+
 pub fn read_cached_media_bytes(
     media_root: &Path,
     variant: &str,
@@ -1905,15 +1963,26 @@ pub fn read_cached_media_bytes(
 
     for dir in dirs {
         for (ext, mime) in [("jpg", "image/jpeg"), ("png", "image/png")] {
-            let candidate = media_root.join(dir).join(format!("{sha256}.{ext}"));
-            if candidate.exists() {
-                let meta = fs::metadata(&candidate).map_err(|e| format!("Stat media failed: {e}"))?;
-                if meta.len() as usize > MAX_IMAGE_BYTES {
-                    return Err("Media file exceeds 5 MiB limit".to_string());
-                }
-                let bytes = fs::read(&candidate).map_err(|e| format!("Read media failed: {e}"))?;
-                return Ok((bytes, mime));
+            use std::io::Read;
+            let file = match open_cached_file(media_root, dir, &format!("{sha256}.{ext}")) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Open media failed: {e}")),
+            };
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("Stat media failed: {e}"))?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+                return Err("Invalid media file or size".into());
             }
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.take(MAX_IMAGE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("Read media failed: {e}"))?;
+            if bytes.len() as u64 != meta.len() {
+                return Err("Media file size changed during read".into());
+            }
+            return Ok((bytes, mime));
         }
     }
 
@@ -2410,6 +2479,29 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!moved.join(&name).exists());
         assert_eq!(fs::read(external.join(&name)).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_media_rejects_file_and_directory_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let originals = root.join("originals");
+        fs::create_dir(&originals).unwrap();
+        let hash = "a".repeat(64);
+        let name = format!("{hash}.jpg");
+        let path = originals.join(&name);
+        fs::write(&path, b"abc").unwrap();
+        let read = || read_cached_media_bytes(root, "original", &hash);
+        assert_eq!(read().unwrap().0, b"abc");
+        fs::rename(&path, root.join(&name)).unwrap();
+        symlink(root.join(&name), &path).unwrap();
+        assert!(read().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&originals).unwrap();
+        symlink(root, &originals).unwrap();
+        assert!(read().is_err());
     }
 
     #[cfg(unix)]
